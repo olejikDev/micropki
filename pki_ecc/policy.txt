@@ -1,0 +1,19 @@
+Certificate Policy Document
+============================================================
+
+CA Name: ECC Demo Root CA
+Certificate Serial Number: 4a9b5cd333
+Validity Period:
+  - Not Before: 2026-04-02T16:01:15+00:00
+  - Not After: 2036-03-30T16:01:15+00:00
+Key Algorithm: ECC with 384 bits
+Key Usage: Digital Signature, Certificate Signing, CRL Signing
+Basic Constraints: CA=TRUE
+
+Policy Statement:
+This Root CA is part of the MicroPKI demonstration project. 
+It is intended for educational and testing purposes only.
+This CA should NOT be used in production environments.
+
+Policy Version: 1.0
+Creation Date: 2026-04-02T16:01:15.260772+00:00
