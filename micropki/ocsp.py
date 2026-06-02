@@ -3,13 +3,12 @@
 from datetime import datetime, timezone
 from typing import Optional, Tuple
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.backends import default_backend
 
 from .database import CertificateDatabase
 
 
 class OCSPResponder:
-    """Simplified OCSP responder for certificate status queries"""
+    """OCSP responder for certificate status queries (JSON-based)"""
 
     def __init__(
         self,
@@ -39,8 +38,8 @@ class OCSPResponder:
 
         return 'good', None, None
 
-    def handle_request(self, serial_hex: str, client_ip: str = 'unknown') -> dict:
-        """Handle OCSP request and return status"""
+    def get_status_json(self, serial_hex: str, client_ip: str = 'unknown') -> dict:
+        """Get status as JSON"""
         import time
         start_time = time.time()
 

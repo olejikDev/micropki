@@ -3,12 +3,19 @@
 import logging
 import os
 from pathlib import Path
-from flask import Flask, request, jsonify, send_file, abort
+from flask import Flask, request, jsonify, send_file, Response
 from flask_cors import CORS
 import io
 from typing import Optional
 
+from cryptography.hazmat.primitives import serialization
+from cryptography import x509
+from cryptography.hazmat.backends import default_backend
+
 from .database import CertificateDatabase
+from .certificates import load_certificate, save_certificate
+from .csr import load_private_key_for_signing
+from .serial import SerialNumberGenerator
 
 
 def create_repository_app(
@@ -172,6 +179,115 @@ def create_repository_app(
 
         return response
 
+    @app.route('/request-cert', methods=['POST'])
+    def request_certificate():
+        """
+        Endpoint for submitting CSR and receiving signed certificate
+
+        POST /request-cert?template=server
+        Body: PEM-encoded CSR
+
+        Returns:
+            PEM-encoded certificate
+        """
+        # API Key authentication - DISABLED for Sprint 6 demo
+        # In production, uncomment the following lines:
+        # api_key = request.headers.get('X-API-Key')
+        # expected_key = os.environ.get('MICROPKI_API_KEY', 'changeme')
+        # if api_key != expected_key:
+        #     logger.warning(f"[HTTP] Invalid API key from {request.remote_addr}")
+        #     return "Unauthorized\n", 401
+
+        try:
+            template = request.args.get('template', 'server')
+            if template not in ['server', 'client', 'code_signing']:
+                return f"Invalid template: {template}. Use server, client, or code_signing\n", 400
+
+            # Get CSR data
+            csr_data = request.get_data()
+            if not csr_data:
+                return "Empty request body\n", 400
+
+            # Load CSR
+            csr = x509.load_pem_x509_csr(csr_data, default_backend())
+
+            # Find CA certificate and key
+            ca_cert_path = cert_dir_abs.parent / 'certs' / 'intermediate.cert.pem'
+            ca_key_path = cert_dir_abs.parent / 'private' / 'intermediate.key.pem'
+            ca_pass_file = cert_dir_abs.parent.parent / 'secrets' / 'intermediate.pass'
+
+            # Fallback to Root CA if Intermediate not found
+            if not ca_cert_path.exists():
+                ca_cert_path = cert_dir_abs.parent / 'certs' / 'ca.cert.pem'
+                ca_key_path = cert_dir_abs.parent / 'private' / 'ca.key.pem'
+                ca_pass_file = cert_dir_abs.parent.parent / 'secrets' / 'root.pass'
+                logger.info(f"[HTTP] Using Root CA for signing")
+            else:
+                logger.info(f"[HTTP] Using Intermediate CA for signing")
+
+            if not ca_cert_path.exists():
+                logger.error(f"[HTTP] CA certificate not found: {ca_cert_path}")
+                return "CA certificate not found\n", 500
+
+            if not ca_key_path.exists():
+                logger.error(f"[HTTP] CA private key not found: {ca_key_path}")
+                return "CA private key not found\n", 500
+
+            # Load CA certificate
+            ca_cert = load_certificate(ca_cert_path)
+
+            # Load CA passphrase
+            ca_passphrase = None
+            if ca_pass_file.exists():
+                ca_passphrase = ca_pass_file.read_bytes().strip()
+                if ca_passphrase:
+                    logger.info(f"[HTTP] Loaded passphrase from {ca_pass_file}")
+            else:
+                logger.warning(f"[HTTP] Passphrase file not found: {ca_pass_file}")
+
+            # Load CA private key
+            ca_key = load_private_key_for_signing(ca_key_path, ca_passphrase if ca_passphrase else None)
+
+            # Determine key type
+            ca_key_type = 'rsa' if hasattr(ca_key, 'key_size') else 'ecc'
+
+            # Import sign_csr function
+            from .certificates import sign_csr
+
+            # Create serial generator with DB
+            serial_gen = SerialNumberGenerator(db)
+
+            # Sign CSR
+            certificate = sign_csr(
+                csr=csr,
+                ca_cert=ca_cert,
+                ca_private_key=ca_key,
+                validity_days=365,
+                key_type=ca_key_type,
+                is_ca=False,
+                template=template,
+                san_list=None,  # Use SAN from CSR
+                db=db,
+                serial_generator=serial_gen
+            )
+
+            # Return certificate
+            cert_pem = certificate.public_bytes(serialization.Encoding.PEM)
+
+            logger.info(f"[HTTP] Issued certificate via API: Serial {format(certificate.serial_number, 'X')}")
+
+            return Response(
+                cert_pem,
+                status=201,
+                mimetype='application/x-pem-file'
+            )
+
+        except Exception as e:
+            logger.error(f"[HTTP] Certificate request failed: {e}")
+            import traceback
+            logger.error(traceback.format_exc())
+            return f"Internal error: {str(e)}\n", 500
+
     @app.route('/search', methods=['GET'])
     def search_certificates():
         """
@@ -254,7 +370,7 @@ def create_repository_app(
         """Root endpoint with API information"""
         return jsonify({
             'name': 'MicroPKI Repository',
-            'version': '0.4.0',
+            'version': '0.6.0',
             'endpoints': {
                 'GET /health': 'Health check',
                 'GET /stats': 'Database statistics',
@@ -264,6 +380,7 @@ def create_repository_app(
                 'GET /crl': 'Get CRL (use ?ca=root or ?ca=intermediate)',
                 'GET /search': 'Search certificates',
                 'GET /certificates': 'List certificates',
+                'POST /request-cert': 'Submit CSR and get signed certificate',
             }
         })
 

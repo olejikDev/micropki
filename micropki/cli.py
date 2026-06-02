@@ -31,6 +31,7 @@ from .serial import SerialNumberGenerator, get_serial_generator
 from .repository import run_repository_server
 from .crl import CRLGenerator
 from .ocsp_responder import run_ocsp_server
+from .client import generate_csr, request_certificate, validate_certificate, check_revocation_status
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization, hashes
@@ -839,6 +840,157 @@ def cmd_ocsp_serve(args):
         return 1
 
 
+def cmd_client_gen_csr(args):
+    """Команда: micropki client gen-csr"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        out_key = Path(args.out_key)
+        out_csr = Path(args.out_csr)
+
+        logger.info(f"Generating {args.key_type} key (size: {args.key_size})")
+
+        private_key, csr = generate_csr(
+            subject_dn=args.subject,
+            key_type=args.key_type,
+            key_size=args.key_size,
+            san_list=args.san if args.san else None,
+            out_key=out_key,
+            out_csr=out_csr,
+            logger=logger
+        )
+
+        print(f"\n✅ CSR generated successfully!")
+        print(f"   Private key: {out_key} (⚠️ UNENCRYPTED)")
+        print(f"   CSR: {out_csr}")
+
+        return 0
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to generate CSR: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
+
+def cmd_client_request_cert(args):
+    """Команда: micropki client request-cert"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        csr_path = Path(args.csr)
+        out_cert = Path(args.out_cert)
+
+        if not csr_path.exists():
+            print(f"❌ CSR file not found: {csr_path}", file=sys.stderr)
+            return 1
+
+        certificate = request_certificate(
+            csr_path=csr_path,
+            template=args.template,
+            ca_url=args.ca_url,
+            out_cert=out_cert,
+            api_key=args.api_key,
+            logger=logger
+        )
+
+        print(f"\n✅ Certificate issued successfully!")
+        print(f"   Certificate: {out_cert}")
+        print(f"   Serial: {format(certificate.serial_number, 'X')}")
+
+        return 0
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to request certificate: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
+
+def cmd_client_validate(args):
+    """Команда: micropki client validate"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        cert_path = Path(args.cert)
+        untrusted_paths = [Path(p) for p in args.untrusted] if args.untrusted else []
+        trusted_paths = [Path(args.trusted)] if args.trusted else []
+
+        if not cert_path.exists():
+            print(f"❌ Certificate not found: {cert_path}", file=sys.stderr)
+            return 1
+
+        validation_time = None
+        if args.validation_time:
+            from datetime import datetime
+            validation_time = datetime.fromisoformat(args.validation_time)
+
+        result = validate_certificate(
+            cert_path=cert_path,
+            untrusted_paths=untrusted_paths,
+            trusted_paths=trusted_paths,
+            validation_time=validation_time,
+            check_revocation=(args.mode == 'full'),
+            ocsp_url=args.ocsp_url,
+            crl_url=args.crl_url,
+            logger=logger
+        )
+
+        if args.format == 'json':
+            print(json.dumps(result.to_dict(), indent=2))
+        else:
+            result.print_report()
+
+        return 0 if result.passed else 1
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to validate certificate: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
+
+def cmd_client_check_status(args):
+    """Команда: micropki client check-status"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        cert_path = Path(args.cert)
+        issuer_path = Path(args.ca_cert)
+
+        if not cert_path.exists():
+            print(f"❌ Certificate not found: {cert_path}", file=sys.stderr)
+            return 1
+
+        if not issuer_path.exists():
+            print(f"❌ Issuer certificate not found: {issuer_path}", file=sys.stderr)
+            return 1
+
+        result = check_revocation_status(
+            cert_path=cert_path,
+            issuer_cert_path=issuer_path,
+            ocsp_url=args.ocsp_url,
+            crl_url=args.crl_url,
+            logger=logger
+        )
+
+        print(f"\nCertificate: {result['serial']}")
+        print(f"  Subject: {result['subject']}")
+        print(f"  Status: {result['status'].upper()}")
+
+        if result['status'] == 'revoked':
+            print(f"  Revocation date: {result['revocation_date']}")
+            print(f"  Revocation reason: {result['revocation_reason']}")
+        print(f"  Check method: {result['method_used']}")
+
+        return 0 if result['status'] != 'revoked' else 1
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to check status: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
 def main():
     """Главная точка входа"""
     parser = argparse.ArgumentParser(
@@ -1043,6 +1195,50 @@ def main():
     ocsp_serve_parser.add_argument('--debug', action='store_true')
     ocsp_serve_parser.add_argument('--log-file')
 
+    # Subcommand: client
+    client_parser = subparsers.add_parser('client', help='Client tools')
+    client_subparsers = client_parser.add_subparsers(dest='client_command', help='Client commands')
+    client_subparsers.required = True
+
+    # client gen-csr
+    gen_csr_parser = client_subparsers.add_parser('gen-csr', help='Generate CSR')
+    gen_csr_parser.add_argument('--subject', required=True, help='Distinguished Name')
+    gen_csr_parser.add_argument('--key-type', choices=['rsa', 'ecc'], default='rsa')
+    gen_csr_parser.add_argument('--key-size', type=int, default=2048)
+    gen_csr_parser.add_argument('--san', action='append')
+    gen_csr_parser.add_argument('--out-key', default='./key.pem', help='Output private key')
+    gen_csr_parser.add_argument('--out-csr', default='./request.csr.pem', help='Output CSR')
+    gen_csr_parser.add_argument('--log-file')
+
+    # client request-cert
+    req_cert_parser = client_subparsers.add_parser('request-cert', help='Request certificate from CA')
+    req_cert_parser.add_argument('--csr', required=True, help='CSR file path')
+    req_cert_parser.add_argument('--template', required=True, choices=['server', 'client', 'code_signing'])
+    req_cert_parser.add_argument('--ca-url', required=True, help='Repository base URL')
+    req_cert_parser.add_argument('--api-key', help='API key for authentication')
+    req_cert_parser.add_argument('--out-cert', default='./cert.pem', help='Output certificate')
+    req_cert_parser.add_argument('--log-file')
+
+    # client validate
+    validate_parser = client_subparsers.add_parser('validate', help='Validate certificate chain')
+    validate_parser.add_argument('--cert', required=True, help='Leaf certificate')
+    validate_parser.add_argument('--untrusted', action='append', help='Intermediate certificate(s)')
+    validate_parser.add_argument('--trusted', default='./pki/certs/ca.cert.pem', help='Trusted root certificate')
+    validate_parser.add_argument('--validation-time', help='Validation time (ISO format)')
+    validate_parser.add_argument('--mode', choices=['chain', 'full'], default='full')
+    validate_parser.add_argument('--crl-url', help='CRL URL')
+    validate_parser.add_argument('--ocsp-url', help='OCSP URL')
+    validate_parser.add_argument('--format', choices=['text', 'json'], default='text')
+    validate_parser.add_argument('--log-file')
+
+    # client check-status
+    check_status_parser = client_subparsers.add_parser('check-status', help='Check revocation status')
+    check_status_parser.add_argument('--cert', required=True, help='Certificate to check')
+    check_status_parser.add_argument('--ca-cert', required=True, help='Issuer CA certificate')
+    check_status_parser.add_argument('--crl-url', help='CRL URL (overrides AIA)')
+    check_status_parser.add_argument('--ocsp-url', help='OCSP URL (overrides AIA)')
+    check_status_parser.add_argument('--log-file')
+
     args = parser.parse_args()
 
     # Route commands
@@ -1071,6 +1267,15 @@ def main():
         return cmd_repo_serve(args)
     elif args.command == 'ocsp' and args.ocsp_command == 'serve':
         return cmd_ocsp_serve(args)
+    elif args.command == 'client':
+        if args.client_command == 'gen-csr':
+            return cmd_client_gen_csr(args)
+        elif args.client_command == 'request-cert':
+            return cmd_client_request_cert(args)
+        elif args.client_command == 'validate':
+            return cmd_client_validate(args)
+        elif args.client_command == 'check-status':
+            return cmd_client_check_status(args)
 
     parser.print_help()
     return 1
