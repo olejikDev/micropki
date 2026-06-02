@@ -51,7 +51,7 @@ def create_repository_app(
         """
         # Validate hex format
         try:
-            if not all(c in '0123456789ABCDEFabcdef' for c in serial_hex):
+            if not serial_hex or not all(c in '0123456789ABCDEFabcdef' for c in serial_hex):
                 raise ValueError("Invalid hex characters")
             int(serial_hex, 16)  # Validate conversion
         except ValueError:
@@ -99,9 +99,9 @@ def create_repository_app(
 
         # Try multiple possible locations
         possible_paths = [
-            cert_dir_abs / cert_filename,  # Absolute path from cert_dir
-            Path.cwd() / "pki" / "certs" / cert_filename,  # Relative from CWD
-            Path.cwd() / cert_filename,  # Direct in CWD
+            cert_dir_abs / cert_filename,
+            Path.cwd() / "pki" / "certs" / cert_filename,
+            Path.cwd() / cert_filename,
         ]
 
         cert_file = None
@@ -130,15 +130,47 @@ def create_repository_app(
     @app.route('/crl', methods=['GET'])
     def get_crl():
         """
-        CRL endpoint (placeholder for Sprint 4)
+        Get CRL for a CA (Sprint 4)
 
-        GET /crl
-
-        Returns:
-            501 Not Implemented
+        GET /crl (defaults to intermediate)
+        GET /crl?ca=root
+        GET /crl?ca=intermediate
         """
-        logger.info("[HTTP] CRL endpoint called (not implemented)")
-        return "CRL generation not yet implemented\n", 501
+        ca_type = request.args.get('ca', 'intermediate')
+
+        if ca_type not in ['root', 'intermediate']:
+            return f"Invalid CA type: {ca_type}. Use 'root' or 'intermediate'.\n", 400
+
+        # Build path to CRL file
+        crl_dir = cert_dir_abs.parent / 'crl'
+        crl_file = crl_dir / f"{ca_type}.crl.pem"
+
+        # Try alternative locations
+        if not crl_file.exists():
+            crl_file = Path.cwd() / 'pki' / 'crl' / f"{ca_type}.crl.pem"
+
+        if not crl_file.exists():
+            logger.warning(f"[HTTP] CRL not found: {crl_file}")
+            return f"{ca_type.capitalize()} CRL not found\n", 404
+
+        logger.info(f"[HTTP] Serving CRL: {crl_file}")
+
+        # Set caching headers based on file modification time
+        from datetime import datetime, timezone
+        mtime = datetime.fromtimestamp(crl_file.stat().st_mtime, tz=timezone.utc)
+
+        response = send_file(
+            crl_file,
+            mimetype='application/pkix-crl',
+            as_attachment=False,
+            last_modified=mtime
+        )
+
+        # Add cache control
+        response.headers['Cache-Control'] = 'max-age=3600'  # 1 hour
+        response.headers['Content-Type'] = 'application/pkix-crl'
+
+        return response
 
     @app.route('/search', methods=['GET'])
     def search_certificates():
@@ -222,16 +254,16 @@ def create_repository_app(
         """Root endpoint with API information"""
         return jsonify({
             'name': 'MicroPKI Repository',
-            'version': '0.3.0',
+            'version': '0.4.0',
             'endpoints': {
                 'GET /health': 'Health check',
                 'GET /stats': 'Database statistics',
                 'GET /certificate/<serial>': 'Get certificate by serial',
                 'GET /ca/root': 'Get Root CA certificate',
                 'GET /ca/intermediate': 'Get Intermediate CA certificate',
+                'GET /crl': 'Get CRL (use ?ca=root or ?ca=intermediate)',
                 'GET /search': 'Search certificates',
                 'GET /certificates': 'List certificates',
-                'GET /crl': 'CRL (placeholder)'
             }
         })
 

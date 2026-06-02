@@ -24,6 +24,7 @@ class CertificateDatabase:
     def _init_schema(self):
         """Initialize database schema if not exists"""
         with self._get_connection() as conn:
+            # Certificates table
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS certificates (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -40,10 +41,31 @@ class CertificateDatabase:
                 )
             """)
 
-            # Create indexes for performance
+            # Indexes for performance
             conn.execute("CREATE INDEX IF NOT EXISTS idx_serial_hex ON certificates(serial_hex)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_status ON certificates(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_not_after ON certificates(not_after)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_issuer ON certificates(issuer)")
+
+            # CRL metadata table (Sprint 4)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS crl_metadata (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ca_subject TEXT NOT NULL UNIQUE,
+                    crl_number INTEGER NOT NULL,
+                    last_generated TEXT NOT NULL,
+                    next_update TEXT NOT NULL,
+                    crl_path TEXT NOT NULL
+                )
+            """)
+
+            # Counter table for serial numbers
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS serial_counter (
+                    id INTEGER PRIMARY KEY,
+                    counter INTEGER NOT NULL
+                )
+            """)
 
             conn.commit()
 
@@ -164,18 +186,89 @@ class CertificateDatabase:
             conn.commit()
             return cursor.rowcount > 0
 
-    def get_revoked_certificates(self) -> List[Dict[str, Any]]:
+    def revoke_certificate(self, serial_hex: str, reason: str) -> bool:
+        """
+        Revoke a certificate by serial number
+
+        Args:
+            serial_hex: Serial number in hexadecimal
+            reason: Revocation reason string
+
+        Returns:
+            True if certificate was revoked, False if already revoked
+
+        Raises:
+            ValueError: If certificate not found
+        """
+        serial_hex = serial_hex.upper()
+
+        # Check if certificate exists
+        cert = self.get_certificate_by_serial(serial_hex)
+        if not cert:
+            raise ValueError(f"Certificate not found: {serial_hex}")
+
+        # Check if already revoked
+        if cert['status'] == 'revoked':
+            return False
+
+        # Update status
+        now = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            conn.execute("""
+                UPDATE certificates
+                SET status = 'revoked', 
+                    revocation_reason = ?,
+                    revocation_date = ?
+                WHERE serial_hex = ?
+            """, (reason, now, serial_hex))
+            conn.commit()
+
+        return True
+
+    def get_certificate_status(self, serial_hex: str) -> Dict[str, Any]:
+        """
+        Get revocation status of a certificate
+
+        Args:
+            serial_hex: Serial number in hexadecimal
+
+        Returns:
+            Dictionary with status information
+        """
+        cert = self.get_certificate_by_serial(serial_hex.upper())
+        if not cert:
+            return {'status': 'not_found', 'serial': serial_hex}
+
+        return {
+            'status': cert['status'],
+            'serial': cert['serial_hex'],
+            'subject': cert['subject'],
+            'issuer': cert['issuer'],
+            'revocation_reason': cert.get('revocation_reason'),
+            'revocation_date': cert.get('revocation_date')
+        }
+
+    def get_revoked_certificates(self, issuer_subject: Optional[str] = None) -> List[Dict[str, Any]]:
         """
         Get all revoked certificates (for CRL generation)
+
+        Args:
+            issuer_subject: Optional filter by issuer DN
 
         Returns:
             List of revoked certificate records
         """
-        with self._get_connection() as conn:
-            cursor = conn.execute(
-                "SELECT * FROM certificates WHERE status = 'revoked'"
-            )
-            return [dict(row) for row in cursor.fetchall()]
+        if issuer_subject:
+            with self._get_connection() as conn:
+                cursor = conn.execute(
+                    "SELECT * FROM certificates WHERE status = 'revoked' AND issuer = ?",
+                    (issuer_subject,)
+                )
+                return [dict(row) for row in cursor.fetchall()]
+        else:
+            with self._get_connection() as conn:
+                cursor = conn.execute("SELECT * FROM certificates WHERE status = 'revoked'")
+                return [dict(row) for row in cursor.fetchall()]
 
     def update_expired_status(self) -> int:
         """
@@ -208,7 +301,74 @@ class CertificateDatabase:
                 GROUP BY status
             """)
             stats = {row['status']: row['count'] for row in cursor.fetchall()}
-
-            # Add total
             stats['total'] = sum(stats.values())
             return stats
+
+    def get_crl_metadata(self, ca_subject: str) -> Optional[Dict[str, Any]]:
+        """
+        Get CRL metadata for a CA
+
+        Args:
+            ca_subject: Subject DN of the CA
+
+        Returns:
+            Dictionary with CRL metadata or None
+        """
+        with self._get_connection() as conn:
+            cursor = conn.execute(
+                "SELECT * FROM crl_metadata WHERE ca_subject = ?",
+                (ca_subject,)
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+    def update_crl_metadata(self, ca_subject: str, crl_number: int,
+                            last_generated: str, next_update: str, crl_path: str):
+        """
+        Update CRL metadata in database
+
+        Args:
+            ca_subject: Subject DN of the CA
+            crl_number: New CRL number
+            last_generated: Generation timestamp
+            next_update: Next update timestamp
+            crl_path: Path to CRL file
+        """
+        with self._get_connection() as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO crl_metadata 
+                (ca_subject, crl_number, last_generated, next_update, crl_path)
+                VALUES (?, ?, ?, ?, ?)
+            """, (ca_subject, crl_number, last_generated, next_update, crl_path))
+            conn.commit()
+
+    def get_next_crl_number(self, ca_subject: str) -> int:
+        """
+        Get next CRL number for a CA
+
+        Args:
+            ca_subject: Subject DN of the CA
+
+        Returns:
+            Next CRL number (incremented)
+        """
+        metadata = self.get_crl_metadata(ca_subject)
+        if metadata:
+            return metadata['crl_number'] + 1
+        return 1
+
+    def get_serial_counter(self) -> int:
+        """Get and increment serial counter"""
+        with self._get_connection() as conn:
+            cursor = conn.execute("SELECT counter FROM serial_counter WHERE id = 1")
+            row = cursor.fetchone()
+
+            if row:
+                counter = row[0] + 1
+                conn.execute("UPDATE serial_counter SET counter = ? WHERE id = 1", (counter,))
+            else:
+                counter = 1
+                conn.execute("INSERT INTO serial_counter (id, counter) VALUES (1, 1)")
+
+            conn.commit()
+            return counter

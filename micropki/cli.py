@@ -8,7 +8,7 @@ import sys
 import argparse
 import os
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 import traceback
 
 from .ca import RootCA
@@ -28,6 +28,7 @@ from .templates import get_template
 from .database import CertificateDatabase
 from .serial import SerialNumberGenerator, get_serial_generator
 from .repository import run_repository_server
+from .crl import CRLGenerator
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization, hashes
@@ -248,7 +249,7 @@ def cmd_ca_issue_cert(args):
 
         safe_name = common_name.replace(' ', '_').replace('*', 'wildcard')
 
-        # Инициализируем базу данных если путь указан
+        # Initialize database if path specified
         db = None
         if hasattr(args, 'db_path') and args.db_path:
             db_path = Path(args.db_path)
@@ -307,7 +308,7 @@ def cmd_ca_issue_cert(args):
 
         ca_key_type = 'rsa' if hasattr(ca_key, 'key_size') else 'ecc'
 
-        # Создаем генератор серийных номеров с БД
+        # Create serial generator with DB
         serial_gen = None
         if db:
             serial_gen = SerialNumberGenerator(db)
@@ -403,15 +404,6 @@ def cmd_db_init(args):
         logger.info(f"Initializing database at {db_path}")
 
         db = CertificateDatabase(db_path)
-
-        with db._get_connection() as conn:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS serial_counter (
-                    id INTEGER PRIMARY KEY,
-                    counter INTEGER NOT NULL
-                )
-            """)
-            conn.commit()
 
         logger.info("Database initialized successfully")
 
@@ -579,6 +571,171 @@ def cmd_repo_serve(args):
         return 1
 
 
+def cmd_ca_revoke(args):
+    """Команда: micropki ca revoke <serial>"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        # Initialize database
+        db_path = Path(args.db_path)
+        if not db_path.exists():
+            print(f"❌ Database not found: {db_path}", file=sys.stderr)
+            print("   Run 'micropki db init' first.", file=sys.stderr)
+            return 1
+
+        db = CertificateDatabase(db_path)
+
+        # Validate reason
+        try:
+            reason = CRLGenerator.validate_reason(args.reason)
+        except ValueError as e:
+            print(f"❌ {e}", file=sys.stderr)
+            return 1
+
+        # Revoke certificate
+        serial_hex = args.serial.upper()
+
+        try:
+            revoked = db.revoke_certificate(serial_hex, reason)
+        except ValueError as e:
+            print(f"❌ {e}", file=sys.stderr)
+            return 1
+
+        if revoked:
+            print(f"\n✅ Certificate revoked successfully!")
+            print(f"   Serial: {serial_hex}")
+            print(f"   Reason: {reason}")
+            print(f"   Date: {datetime.now(timezone.utc).isoformat()}")
+            logger.info(f"Certificate revoked: {serial_hex}, reason: {reason}")
+        else:
+            print(f"\n⚠️  Certificate already revoked: {serial_hex}")
+            logger.warning(f"Attempted to revoke already revoked certificate: {serial_hex}")
+
+        return 0
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to revoke certificate: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
+
+def cmd_ca_gen_crl(args):
+    """Команда: micropki ca gen-crl"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        # Determine paths
+        out_dir = Path(args.out_dir)
+        ca_type = args.ca.lower()
+
+        if ca_type == 'root':
+            ca_cert_path = out_dir / 'certs' / 'ca.cert.pem'
+            ca_key_path = out_dir / 'private' / 'ca.key.pem'
+            passphrase_file = Path(args.root_pass_file) if args.root_pass_file else None
+        elif ca_type == 'intermediate':
+            ca_cert_path = out_dir / 'certs' / 'intermediate.cert.pem'
+            ca_key_path = out_dir / 'private' / 'intermediate.key.pem'
+            passphrase_file = Path(args.intermediate_pass_file) if args.intermediate_pass_file else None
+        else:
+            print(f"❌ Invalid CA type: {ca_type}. Use 'root' or 'intermediate'", file=sys.stderr)
+            return 1
+
+        # Check files exist
+        if not ca_cert_path.exists():
+            print(f"❌ CA certificate not found: {ca_cert_path}", file=sys.stderr)
+            return 1
+
+        if not ca_key_path.exists():
+            print(f"❌ CA private key not found: {ca_key_path}", file=sys.stderr)
+            return 1
+
+        if not passphrase_file or not passphrase_file.exists():
+            print(f"❌ Passphrase file not found: {passphrase_file}", file=sys.stderr)
+            return 1
+
+        # Load passphrase
+        ca_passphrase = load_passphrase_from_file(passphrase_file)
+
+        # Initialize database
+        db_path = Path(args.db_path)
+        if not db_path.exists():
+            print(f"❌ Database not found: {db_path}", file=sys.stderr)
+            print("   Run 'micropki db init' first.", file=sys.stderr)
+            return 1
+
+        db = CertificateDatabase(db_path)
+
+        # Generate CRL
+        crl_gen = CRLGenerator(db, out_dir, logger)
+
+        out_file = Path(args.out_file) if args.out_file else None
+
+        crl_path = crl_gen.generate_crl(
+            ca_cert_path=ca_cert_path,
+            ca_key_path=ca_key_path,
+            ca_passphrase=ca_passphrase,
+            ca_type=ca_type,
+            next_update_days=args.next_update,
+            out_file=out_file
+        )
+
+        print(f"\n✅ CRL generated successfully!")
+        print(f"   CA: {ca_type}")
+        print(f"   File: {crl_path}")
+        print(f"   Next update: {args.next_update} days")
+
+        # Verify with OpenSSL if available
+        print(f"\n📋 To verify with OpenSSL:")
+        print(f"   openssl crl -in {crl_path} -inform PEM -text -noout")
+
+        return 0
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to generate CRL: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
+
+def cmd_ca_check_revoked(args):
+    """Команда: micropki ca check-revoked <serial>"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        db_path = Path(args.db_path)
+        if not db_path.exists():
+            print(f"❌ Database not found: {db_path}", file=sys.stderr)
+            return 1
+
+        db = CertificateDatabase(db_path)
+
+        serial_hex = args.serial.upper()
+        status = db.get_certificate_status(serial_hex)
+
+        if status['status'] == 'not_found':
+            print(f"❌ Certificate not found: {serial_hex}", file=sys.stderr)
+            return 1
+
+        print(f"\nCertificate: {serial_hex}")
+        print(f"  Subject: {status['subject']}")
+        print(f"  Status: {status['status']}")
+
+        if status['status'] == 'revoked':
+            print(f"  Revocation reason: {status['revocation_reason']}")
+            print(f"  Revocation date: {status['revocation_date']}")
+
+        logger.info(f"Checked certificate status: {serial_hex} -> {status['status']}")
+
+        return 0
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to check certificate: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
+
 def main():
     """Главная точка входа"""
     parser = argparse.ArgumentParser(
@@ -591,14 +748,6 @@ def main():
       --subject "/CN=Demo Root CA" \\
       --key-type rsa \\
       --key-size 4096 \\
-      --passphrase-file ./secrets/ca.pass \\
-      --out-dir ./pki
-
-  # Initialize ECC-based Root CA (P-384)
-  micropki ca init \\
-      --subject "CN=ECC Root CA,O=MicroPKI,C=US" \\
-      --key-type ecc \\
-      --key-size 384 \\
       --passphrase-file ./secrets/ca.pass \\
       --out-dir ./pki
 
@@ -619,8 +768,13 @@ def main():
       --ca-pass-file ./secrets/intermediate.pass \\
       --template server \\
       --subject "CN=example.com" \\
-      --san dns:example.com \\
-      --san dns:www.example.com
+      --san dns:example.com
+
+  # Revoke a certificate
+  micropki ca revoke 2A7F... --reason keyCompromise
+
+  # Generate CRL
+  micropki ca gen-crl --ca intermediate --next-update 7
 
   # Database commands
   micropki db init --db-path ./pki/micropki.db
@@ -691,6 +845,34 @@ def main():
     show_parser.add_argument('--db-path', default='./pki/micropki.db')
     show_parser.add_argument('--log-file')
 
+    # ca revoke (Sprint 4)
+    revoke_parser = ca_subparsers.add_parser('revoke', help='Revoke a certificate')
+    revoke_parser.add_argument('serial', help='Certificate serial number (hex)')
+    revoke_parser.add_argument('--reason', default='unspecified',
+                               help='Revocation reason (default: unspecified)')
+    revoke_parser.add_argument('--force', action='store_true', help='Skip confirmation')
+    revoke_parser.add_argument('--db-path', default='./pki/micropki.db')
+    revoke_parser.add_argument('--log-file')
+
+    # ca gen-crl (Sprint 4)
+    gen_crl_parser = ca_subparsers.add_parser('gen-crl', help='Generate CRL')
+    gen_crl_parser.add_argument('--ca', required=True, choices=['root', 'intermediate'],
+                                help='CA type')
+    gen_crl_parser.add_argument('--next-update', type=int, default=7,
+                                help='Days until next CRL update (default: 7)')
+    gen_crl_parser.add_argument('--out-file', help='Custom output file path')
+    gen_crl_parser.add_argument('--out-dir', default='./pki', help='Output directory (default: ./pki)')
+    gen_crl_parser.add_argument('--db-path', default='./pki/micropki.db')
+    gen_crl_parser.add_argument('--root-pass-file', help='Root CA passphrase file')
+    gen_crl_parser.add_argument('--intermediate-pass-file', help='Intermediate CA passphrase file')
+    gen_crl_parser.add_argument('--log-file')
+
+    # ca check-revoked (Sprint 4)
+    check_parser = ca_subparsers.add_parser('check-revoked', help='Check certificate status')
+    check_parser.add_argument('serial', help='Certificate serial number (hex)')
+    check_parser.add_argument('--db-path', default='./pki/micropki.db')
+    check_parser.add_argument('--log-file')
+
     # Subcommand: db
     db_parser = subparsers.add_parser('db', help='Database operations')
     db_subparsers = db_parser.add_subparsers(dest='db_command', help='DB commands')
@@ -715,6 +897,7 @@ def main():
 
     args = parser.parse_args()
 
+    # Route commands
     if args.command == 'ca':
         if args.ca_command == 'init':
             return cmd_ca_init(args)
@@ -726,6 +909,12 @@ def main():
             return cmd_ca_list_certs(args)
         elif args.ca_command == 'show-cert':
             return cmd_ca_show_cert(args)
+        elif args.ca_command == 'revoke':
+            return cmd_ca_revoke(args)
+        elif args.ca_command == 'gen-crl':
+            return cmd_ca_gen_crl(args)
+        elif args.ca_command == 'check-revoked':
+            return cmd_ca_check_revoked(args)
     elif args.command == 'db' and args.db_command == 'init':
         return cmd_db_init(args)
     elif args.command == 'repo' and args.repo_command == 'serve':
