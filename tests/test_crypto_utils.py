@@ -1,81 +1,99 @@
-"""Tests for crypto utilities."""
-
 import pytest
 import tempfile
 from pathlib import Path
+from cryptography.hazmat.primitives import serialization
 
 from micropki.crypto_utils import (
     generate_rsa_key,
     generate_ecc_key,
-    parse_dn,
+    encrypt_private_key,
     save_encrypted_key,
-    load_encrypted_key
+    load_passphrase_from_file
 )
 
 
-def test_generate_rsa_key():
-    """Test RSA key generation."""
-    key = generate_rsa_key(4096)
-    assert key is not None
-    assert key.key_size == 4096
+class TestCryptoUtils:
+    def test_generate_rsa_key(self):
+        """Тест генерации RSA ключа"""
+        key = generate_rsa_key(4096)
+        assert key.key_size == 4096
 
-    # Test invalid key size
-    with pytest.raises(ValueError):
-        generate_rsa_key(2048)
+        # Проверяем что ключ можно использовать для подписи
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
 
+        message = b"test message"
+        signature = key.sign(
+            message,
+            padding.PKCS1v15(),
+            hashes.SHA256()
+        )
+        assert len(signature) > 0
 
-def test_generate_ecc_key():
-    """Test ECC key generation."""
-    key = generate_ecc_key(384)
-    assert key is not None
-    # Check curve type
-    assert key.curve.name == 'secp384r1'
+    def test_generate_rsa_key_invalid_size(self):
+        """Тест генерации RSA ключа с неправильным размером"""
+        with pytest.raises(ValueError):
+            generate_rsa_key(2048)
 
-    # Test invalid curve size
-    with pytest.raises(ValueError):
-        generate_ecc_key(256)
+    def test_generate_ecc_key(self):
+        """Тест генерации ECC ключа"""
+        key = generate_ecc_key(384)
+        from cryptography.hazmat.primitives.asymmetric import ec
+        assert isinstance(key.curve, ec.SECP384R1)
 
+    def test_generate_ecc_key_invalid_size(self):
+        """Тест генерации ECC ключа с неправильным размером"""
+        with pytest.raises(ValueError):
+            generate_ecc_key(256)
 
-def test_parse_dn_slash_notation():
-    """Test DN parsing with slash notation."""
-    dn = parse_dn("/CN=Test CA/O=MicroPKI/C=US")
-    assert dn['CN'] == 'Test CA'
-    assert dn['O'] == 'MicroPKI'
-    assert dn['C'] == 'US'
+    def test_encrypt_private_key_rsa(self):
+        """Тест шифрования RSA приватного ключа"""
+        key = generate_rsa_key(4096)
+        passphrase = b"secure-passphrase-123"
 
+        encrypted = encrypt_private_key(key, passphrase, 'rsa')
 
-def test_parse_dn_comma_notation():
-    """Test DN parsing with comma notation."""
-    dn = parse_dn("CN=Test CA,O=MicroPKI,C=US")
-    assert dn['CN'] == 'Test CA'
-    assert dn['O'] == 'MicroPKI'
-    assert dn['C'] == 'US'
+        # Проверяем что ключ зашифрован
+        assert b"ENCRYPTED PRIVATE KEY" in encrypted
+        assert b"BEGIN ENCRYPTED PRIVATE KEY" in encrypted
 
+    def test_encrypt_private_key_ecc(self):
+        """Тест шифрования ECC приватного ключа"""
+        key = generate_ecc_key(384)
+        passphrase = b"secure-passphrase-456"
 
-def test_parse_dn_simple():
-    """Test DN parsing with simple format."""
-    dn = parse_dn("CN=Test CA")
-    assert dn['CN'] == 'Test CA'
+        encrypted = encrypt_private_key(key, passphrase, 'ecc')
+        assert b"ENCRYPTED PRIVATE KEY" in encrypted
 
+    def test_save_encrypted_key(self):
+        """Тест сохранения зашифрованного ключа"""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            key_path = Path(tmpdir) / 'private' / 'test.key'
+            test_data = b"BEGIN TEST KEY\ntest data\nEND TEST KEY"
 
-def test_encrypt_decrypt_key():
-    """Test key encryption and decryption."""
-    # Generate a key
-    private_key = generate_rsa_key(4096)
-    passphrase = b'test-passphrase-123'
+            save_encrypted_key(test_data, key_path)
+            assert key_path.exists()
+            assert key_path.read_bytes() == test_data
 
-    # Save encrypted key
-    with tempfile.NamedTemporaryFile(delete=False) as tmp:
-        key_path = Path(tmp.name)
+    def test_load_passphrase_from_file(self):
+        """Тест загрузки passphrase из файла"""
+        with tempfile.NamedTemporaryFile(mode='wb', delete=False) as f:
+            f.write(b"my_secret_passphrase\n")
+            f.flush()
 
-    try:
-        save_encrypted_key(private_key, key_path, passphrase, 'rsa')
+            passphrase = load_passphrase_from_file(Path(f.name))
+            assert passphrase == b"my_secret_passphrase"
 
-        # Load and decrypt
-        loaded_key = load_encrypted_key(key_path, passphrase)
+    def test_load_passphrase_from_empty_file(self):
+        """Тест загрузки из пустого файла"""
+        with tempfile.NamedTemporaryFile(mode='wb', delete=False) as f:
+            f.write(b"")
+            f.flush()
 
-        # Verify keys match (compare public keys)
-        assert loaded_key.public_key().public_numbers() == private_key.public_key().public_numbers()
+            with pytest.raises(ValueError):
+                load_passphrase_from_file(Path(f.name))
 
-    finally:
-        key_path.unlink(missing_ok=True)
+    def test_load_passphrase_from_nonexistent_file(self):
+        """Тест загрузки из несуществующего файла"""
+        with pytest.raises(FileNotFoundError):
+            load_passphrase_from_file(Path("/nonexistent/passphrase.file"))

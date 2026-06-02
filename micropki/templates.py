@@ -1,130 +1,165 @@
-"""
-Certificate templates for server, client, and code signing certificates.
-Sprint 2 requirement: distinct templates with proper EKU and SAN policies.
-"""
+"""Certificate templates for different use cases"""
 
 from cryptography import x509
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-from cryptography.hazmat.primitives import hashes
-import ipaddress
+from cryptography.x509.oid import ExtendedKeyUsageOID
+from typing import Dict, Any, Optional
 
 
 class CertificateTemplate:
-    """Base class for certificate templates"""
+    """Базовый класс для шаблонов сертификатов"""
 
-    def __init__(self, name, key_usage, extended_key_usage, require_san=False, allowed_san_types=None):
+    def __init__(self, name: str):
         self.name = name
-        self.key_usage = key_usage  # dict with boolean flags
-        self.extended_key_usage = extended_key_usage  # list of OIDs
-        self.require_san = require_san
-        self.allowed_san_types = allowed_san_types or []
 
-    def validate_san(self, san_entries):
-        """Validate SAN entries against template requirements"""
-        if self.require_san and not san_entries:
-            raise ValueError(f"Template '{self.name}' requires at least one SAN entry")
+    def get_extensions(
+        self,
+        public_key,
+        ca_cert: x509.Certificate,
+        san_extension: Optional[x509.SubjectAlternativeName] = None
+    ) -> Dict[str, Any]:
+        """
+        Получение расширений для сертификата
 
-        for san in san_entries:
-            san_type, san_value = san.split(":", 1)
-            if self.allowed_san_types and san_type not in self.allowed_san_types:
-                raise ValueError(
-                    f"Template '{self.name}' does not allow SAN type '{san_type}'. "
-                    f"Allowed: {self.allowed_san_types}"
-                )
-        return True
+        Returns:
+            Словарь с расширениями
+        """
+        raise NotImplementedError
 
-    def build_san_extension(self, san_entries):
-        """Build SubjectAlternativeName extension from CLI entries"""
-        general_names = []
 
-        for san in san_entries:
-            san_type, san_value = san.split(":", 1)
+class ServerTemplate(CertificateTemplate):
+    """Шаблон для серверных сертификатов (TLS)"""
 
-            if san_type == "dns":
-                general_names.append(x509.DNSName(san_value))
-            elif san_type == "ip":
-                general_names.append(x509.IPAddress(ipaddress.ip_address(san_value)))
-            elif san_type == "email":
-                general_names.append(x509.RFC822Name(san_value))
-            elif san_type == "uri":
-                from urllib.parse import urlparse
-                general_names.append(x509.UniformResourceIdentifier(san_value))
-            else:
-                raise ValueError(f"Unsupported SAN type: {san_type}")
+    def __init__(self):
+        super().__init__("server")
 
-        return x509.SubjectAlternativeName(general_names)
+    def get_extensions(self, public_key, ca_cert, san_extension=None):
+        extensions = {}
 
-    def apply_extensions(self, builder, san_entries=None):
-        """Apply all template-specific extensions to a CertificateBuilder"""
-        # Basic Constraints: CA=FALSE, critical
-        builder = builder.add_extension(
-            x509.BasicConstraints(ca=False, path_length=None),
-            critical=True
-        )
+        # Basic Constraints: не CA
+        extensions['basic_constraints'] = (x509.BasicConstraints(ca=False, path_length=None), True)
 
         # Key Usage
-        builder = builder.add_extension(
-            x509.KeyUsage(
-                digital_signature=self.key_usage.get("digital_signature", False),
-                content_commitment=False,
-                key_encipherment=self.key_usage.get("key_encipherment", False),
-                data_encipherment=False,
-                key_agreement=self.key_usage.get("key_agreement", False),
-                key_cert_sign=False,
-                crl_sign=False,
-                encipher_only=False,
-                decipher_only=False,
-            ),
-            critical=True
+        key_usage = x509.KeyUsage(
+            digital_signature=True,
+            content_commitment=False,
+            key_encipherment=True,
+            data_encipherment=False,
+            key_agreement=False,
+            key_cert_sign=False,
+            crl_sign=False,
+            encipher_only=False,
+            decipher_only=False
+        )
+        extensions['key_usage'] = (key_usage, True)
+
+        # Extended Key Usage: serverAuth
+        extensions['extended_key_usage'] = (
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+            False
         )
 
-        # Extended Key Usage
-        if self.extended_key_usage:
-            builder = builder.add_extension(
-                x509.ExtendedKeyUsage(self.extended_key_usage),
-                critical=False
-            )
+        # Subject Alternative Name
+        if san_extension:
+            extensions['subject_alt_name'] = (san_extension, False)
 
-        # Subject Alternative Name (if provided)
-        if san_entries:
-            builder = builder.add_extension(
-                self.build_san_extension(san_entries),
-                critical=False
-            )
-
-        return builder
+        return extensions
 
 
-# Predefined templates per Sprint 2 requirements
-TEMPLATES = {
-    "server": CertificateTemplate(
-        name="server",
-        key_usage={"digital_signature": True, "key_encipherment": True},
-        extended_key_usage=[ExtendedKeyUsageOID.SERVER_AUTH],
-        require_san=True,
-        allowed_san_types=["dns", "ip"]
-    ),
+class ClientTemplate(CertificateTemplate):
+    """Шаблон для клиентских сертификатов (аутентификация)"""
 
-    "client": CertificateTemplate(
-        name="client",
-        key_usage={"digital_signature": True, "key_agreement": True},
-        extended_key_usage=[ExtendedKeyUsageOID.CLIENT_AUTH],
-        require_san=False,
-        allowed_san_types=["email", "dns"]
-    ),
+    def __init__(self):
+        super().__init__("client")
 
-    "code_signing": CertificateTemplate(
-        name="code_signing",
-        key_usage={"digital_signature": True},
-        extended_key_usage=[ExtendedKeyUsageOID.CODE_SIGNING],
-        require_san=False,
-        allowed_san_types=["dns", "uri"]  # limited per spec
-    ),
-}
+    def get_extensions(self, public_key, ca_cert, san_extension=None):
+        extensions = {}
+
+        # Basic Constraints: не CA
+        extensions['basic_constraints'] = (x509.BasicConstraints(ca=False, path_length=None), True)
+
+        # Key Usage
+        key_usage = x509.KeyUsage(
+            digital_signature=True,
+            content_commitment=False,
+            key_encipherment=False,
+            data_encipherment=False,
+            key_agreement=True,
+            key_cert_sign=False,
+            crl_sign=False,
+            encipher_only=False,
+            decipher_only=False
+        )
+        extensions['key_usage'] = (key_usage, True)
+
+        # Extended Key Usage: clientAuth
+        extensions['extended_key_usage'] = (
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]),
+            False
+        )
+
+        # Subject Alternative Name
+        if san_extension:
+            extensions['subject_alt_name'] = (san_extension, False)
+
+        return extensions
 
 
-def get_template(name):
-    """Retrieve a template by name"""
-    if name not in TEMPLATES:
-        raise ValueError(f"Unknown template: {name}. Available: {list(TEMPLATES.keys())}")
-    return TEMPLATES[name]
+class CodeSigningTemplate(CertificateTemplate):
+    """Шаблон для сертификатов подписи кода"""
+
+    def __init__(self):
+        super().__init__("code_signing")
+
+    def get_extensions(self, public_key, ca_cert, san_extension=None):
+        extensions = {}
+
+        # Basic Constraints: не CA
+        extensions['basic_constraints'] = (x509.BasicConstraints(ca=False, path_length=None), True)
+
+        # Key Usage
+        key_usage = x509.KeyUsage(
+            digital_signature=True,
+            content_commitment=False,
+            key_encipherment=False,
+            data_encipherment=False,
+            key_agreement=False,
+            key_cert_sign=False,
+            crl_sign=False,
+            encipher_only=False,
+            decipher_only=False
+        )
+        extensions['key_usage'] = (key_usage, True)
+
+        # Extended Key Usage: codeSigning
+        extensions['extended_key_usage'] = (
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CODE_SIGNING]),
+            False
+        )
+
+        # Subject Alternative Name (опционально)
+        if san_extension:
+            extensions['subject_alt_name'] = (san_extension, False)
+
+        return extensions
+
+
+def get_template(template_name: str) -> CertificateTemplate:
+    """
+    Получение шаблона по имени
+
+    Args:
+        template_name: Имя шаблона ('server', 'client', 'code_signing')
+
+    Returns:
+        Экземпляр шаблона
+    """
+    templates = {
+        'server': ServerTemplate,
+        'client': ClientTemplate,
+        'code_signing': CodeSigningTemplate
+    }
+
+    if template_name not in templates:
+        raise ValueError(f"Unknown template: {template_name}. Available: {list(templates.keys())}")
+
+    return templates[template_name]()

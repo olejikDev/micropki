@@ -1,39 +1,50 @@
-# Virtual environments
-venv/
-env/
-ENV/
-.venv/
-
-# Python cache
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
 .Python
-
-# Build artifacts
-dist/
+env/
+venv/
+ENV/
 build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
 *.egg-info/
+.installed.cfg
 *.egg
 
-# Sensitive files
-*.key
+# Project specific
+pki/
+*.log
 *.pem
+*.key
 *.pass
 secrets/
-pki/
+.env
+.venv
 
 # IDE
 .vscode/
 .idea/
 *.swp
 *.swo
-
-# Logs
-*.log
-logs/
-
-# OS
+*~
 .DS_Store
-Thumbs.db
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/my-pki/
+pki_ecc/
+micropki/issuance.py

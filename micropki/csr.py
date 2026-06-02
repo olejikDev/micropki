@@ -1,72 +1,120 @@
-"""
-CSR (Certificate Signing Request) handling for Sprint 2
-Simplified version with working signature validation
-"""
+"""Certificate Signing Request (CSR) handling module"""
+
+from datetime import datetime, timezone
+from typing import Optional, Union
+from pathlib import Path
 
 from cryptography import x509
-from cryptography.hazmat.primitives import serialization, hashes
-from cryptography.hazmat.primitives.asymmetric import rsa, ec, padding
-from cryptography.x509.oid import NameOID, ExtensionOID
-import logging
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa, ec
+from cryptography.x509.oid import NameOID
+from cryptography.hazmat.backends import default_backend
 
-logger = logging.getLogger(__name__)
+from .certificates import parse_distinguished_name
+from .crypto_utils import generate_rsa_key, generate_ecc_key
 
 
-def generate_csr(subject_dn, private_key, pathlen=None):
+def generate_csr(
+    subject_dn: str,
+    private_key: Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey],
+    key_type: str,
+    ca: bool = False,
+    path_length: Optional[int] = None
+) -> x509.CertificateSigningRequest:
     """
-    Generate a PKCS#10 Certificate Signing Request.
+    Генерация PKCS#10 Certificate Signing Request
 
     Args:
-        subject_dn: x509.Name object
-        private_key: RSA or EC private key
-        pathlen: Optional path length for CA CSR
+        subject_dn: Distinguished Name для CSR
+        private_key: Приватный ключ
+        key_type: Тип ключа ('rsa' или 'ecc')
+        ca: Является ли запрос для CA сертификата
+        path_length: Ограничение длины пути (для CA)
 
     Returns:
-        bytes: PEM-encoded CSR
+        CSR объект
     """
-    builder = x509.CertificateSigningRequestBuilder()
-    builder = builder.subject_name(subject_dn)
+    subject = parse_distinguished_name(subject_dn)
 
-    # Add Basic Constraints for CA if requested
-    if pathlen is not None:
-        basic_constraints = x509.BasicConstraints(ca=True, path_length=pathlen)
+    # Создаем builder для CSR
+    builder = x509.CertificateSigningRequestBuilder()
+    builder = builder.subject_name(subject)
+
+    # Добавляем Basic Constraints для CA если нужно
+    if ca:
+        basic_constraints = x509.BasicConstraints(ca=True, path_length=path_length)
         builder = builder.add_extension(basic_constraints, critical=True)
 
-    # Build and sign the CSR
-    csr = builder.sign(private_key, hashes.SHA256())
+    # Выбираем алгоритм подписи
+    if key_type == 'rsa':
+        hash_algorithm = hashes.SHA256()
+    else:
+        hash_algorithm = hashes.SHA384()
 
-    return csr.public_bytes(serialization.Encoding.PEM)
+    # Подписываем CSR
+    csr = builder.sign(
+        private_key,
+        hash_algorithm,
+        default_backend()
+    )
+
+    return csr
 
 
-def parse_csr(csr_path):
+def save_csr(csr: x509.CertificateSigningRequest, output_path: Path):
     """
-    Parse an existing CSR from a file.
-
-    Returns:
-        tuple: (x509.CertificateSigningRequest, public_key)
-    """
-    with open(csr_path, "rb") as f:
-        csr_data = f.read()
-
-    csr = x509.load_pem_x509_csr(csr_data)
-    return csr, csr.public_key()
-
-
-def validate_csr_signature(csr):
-    """
-    Verify the signature on a CSR.
-    Returns True if the CSR was successfully loaded (cryptography validates on load).
-
-    Note: cryptography automatically validates the signature when loading a CSR.
-    If the signature is invalid, load_pem_x509_csr() would raise an exception.
-    Therefore, if we have a valid CSR object, the signature is already validated.
+    Сохранение CSR в PEM формате
 
     Args:
-        csr: x509.CertificateSigningRequest object
+        csr: CSR объект
+        output_path: Путь для сохранения
+    """
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    pem_data = csr.public_bytes(serialization.Encoding.PEM)
+    output_path.write_bytes(pem_data)
+
+
+def load_csr(csr_path: Path) -> x509.CertificateSigningRequest:
+    """
+    Загрузка CSR из файла
+
+    Args:
+        csr_path: Путь к CSR файлу
 
     Returns:
-        bool: True if CSR object exists (signature already validated by cryptography)
+        CSR объект
     """
-    # Cryptography validates the signature when loading the CSR
-    # So if we have a CSR object, the signature is valid
-    return csr is not None
+    pem_data = csr_path.read_bytes()
+    return x509.load_pem_x509_csr(pem_data, default_backend())
+
+
+def load_private_key_for_signing(
+    key_path: Path,
+    passphrase: Optional[bytes] = None
+) -> Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey]:
+    """
+    Загрузка приватного ключа для подписи
+
+    Args:
+        key_path: Путь к ключу
+        passphrase: Парольная фраза (если ключ зашифрован)
+
+    Returns:
+        Приватный ключ
+    """
+    pem_data = key_path.read_bytes()
+
+    if passphrase:
+        private_key = serialization.load_pem_private_key(
+            pem_data,
+            password=passphrase,
+            backend=default_backend()
+        )
+    else:
+        private_key = serialization.load_pem_private_key(
+            pem_data,
+            password=None,
+            backend=default_backend()
+        )
+
+    return private_key

@@ -1,427 +1,346 @@
-"""X.509 certificate handling for MicroPKI."""
+"""X.509 certificate handling module"""
 
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Union, Optional, Tuple
+from pathlib import Path
+from typing import Optional, Union, List
+from .database import CertificateDatabase
+from .serial import SerialNumberGenerator, get_serial_generator
 
 from cryptography import x509
 from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa, ec
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from cryptography.hazmat.backends import default_backend
+
+
+
+def parse_distinguished_name(subject_string: str) -> x509.Name:
+    """
+    Парсинг Distinguished Name из строки
+
+    Поддерживает форматы:
+    - "/CN=My CA/O=Demo/C=US"
+    - "CN=My CA,O=Demo,C=US"
+
+    Args:
+        subject_string: Строка с DN
+
+    Returns:
+        x509.Name объект
+    """
+    name_attributes = []
+
+    # Определяем формат и разделитель
+    if subject_string.startswith('/'):
+        # Формат с косой чертой: /CN=Value/O=Value
+        parts = subject_string[1:].split('/')
+        for part in parts:
+            if '=' in part:
+                key, value = part.split('=', 1)
+                name_attributes.append((key, value.strip()))
+    else:
+        # Формат с запятыми: CN=Value,O=Value
+        parts = subject_string.split(',')
+        for part in parts:
+            if '=' in part:
+                key, value = part.split('=', 1)
+                name_attributes.append((key, value.strip()))
+
+    # Создаем список атрибутов имени
+    name_components = []
+    oid_map = {
+        'CN': NameOID.COMMON_NAME,
+        'O': NameOID.ORGANIZATION_NAME,
+        'OU': NameOID.ORGANIZATIONAL_UNIT_NAME,
+        'C': NameOID.COUNTRY_NAME,
+        'ST': NameOID.STATE_OR_PROVINCE_NAME,
+        'L': NameOID.LOCALITY_NAME,
+        'email': NameOID.EMAIL_ADDRESS,
+        'EMAIL': NameOID.EMAIL_ADDRESS,
+        'E': NameOID.EMAIL_ADDRESS,
+    }
+
+    for key, value in name_attributes:
+        if key in oid_map:
+            name_components.append(x509.NameAttribute(oid_map[key], value))
+        else:
+            raise ValueError(f"Unknown DN component: {key}")
+
+    return x509.Name(name_components)
 
 
 def generate_serial_number() -> int:
     """
-    Generate a random serial number using CSPRNG.
-    
-    Uses 39 bits maximum to ensure compatibility with all PKI systems.
-    Some systems (like older OpenSSL) have issues with serial numbers > 159 bits.
-    39 bits is safe and provides sufficient uniqueness.
+    Генерация серийного номера с использованием CSPRNG
 
     Returns:
-        Positive integer serial number (39 bits maximum)
+        Положительное целое число
     """
-    # Generate 5 random bytes (40 bits) - safe and compatible
-    random_bytes = os.urandom(5)
-    serial = int.from_bytes(random_bytes, byteorder='big')
-
-    # Mask to 39 bits (max 2^39 - 1) to ensure compatibility
-    max_39bit = (1 << 39) - 1
-    serial = serial & max_39bit
-
-    # Ensure it's not zero (zero is invalid for X.509 serial numbers)
-    if serial == 0:
-        serial = 1
-
-    return serial
-
-
-def compute_ski(public_key: Union[rsa.RSAPublicKey, ec.EllipticCurvePublicKey]) -> bytes:
-    """
-    Compute Subject Key Identifier (SKI) as per RFC 5280.
-
-    Uses SHA-1 hash of the subjectPublicKey bit string as recommended by RFC 5280.
-    This method is widely used and compatible with most PKI implementations.
-
-    Args:
-        public_key: Public key object
-
-    Returns:
-        SKI bytes (20 bytes for SHA-1)
-    """
-    # Get public key DER encoding
-    public_key_der = public_key.public_bytes(
-        encoding=Encoding.DER,
-        format=PublicFormat.SubjectPublicKeyInfo
-    )
-
-    # Compute SHA-1 hash (as per RFC 5280 recommendation)
-    digest = hashes.Hash(hashes.SHA1(), backend=default_backend())
-    digest.update(public_key_der)
-    return digest.finalize()
+    # Генерируем 20 байт (160 бит) случайных данных
+    serial = int.from_bytes(os.urandom(20), byteorder='big')
+    # Убеждаемся, что серийный номер положительный
+    return serial & 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF
 
 
 def create_self_signed_certificate(
-    subject_dn: dict,
-    private_key: Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey],
-    key_type: str,
-    validity_days: int,
-    ca_flag: bool = True
+        subject_dn: str,
+        private_key: Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey],
+        validity_days: int,
+        key_type: str
 ) -> x509.Certificate:
     """
-    Create a self-signed X.509 v3 certificate.
-
-    This certificate can be used as a Root CA certificate with proper
-    extensions for certificate signing and CRL management.
+    Создание самоподписанного сертификата Root CA
 
     Args:
-        subject_dn: Distinguished Name components as dictionary
-                    Example: {'CN': 'My CA', 'O': 'MicroPKI', 'C': 'RU'}
-        private_key: Private key for signing
-        key_type: 'rsa' or 'ecc' (determines signature algorithm)
-        validity_days: Number of days certificate is valid
-        ca_flag: Whether this is a CA certificate (True for Root CA)
+        subject_dn: Distinguished Name для сертификата
+        private_key: Приватный ключ
+        validity_days: Срок действия в днях
+        key_type: Тип ключа ('rsa' или 'ecc')
 
     Returns:
-        X.509 certificate object ready for signing
-
-    Raises:
-        ValueError: If required DN components are missing or invalid
+        X.509 сертификат
     """
-    from cryptography import x509
-    from cryptography.x509.oid import NameOID
+    # Парсим Subject DN
+    subject = parse_distinguished_name(subject_dn)
+    issuer = subject  # Самоподписанный
 
-    # Validate subject DN
-    if not subject_dn:
-        raise ValueError("Subject DN cannot be empty")
-    
-    if 'CN' not in subject_dn:
-        raise ValueError("Subject DN must contain Common Name (CN)")
+    # Генерируем серийный номер
+    serial_number = generate_serial_number()
 
-    # Build subject name with proper ordering
-    name_attributes = []
-    oid_map = {
-        'CN': NameOID.COMMON_NAME,
-        'C': NameOID.COUNTRY_NAME,
-        'ST': NameOID.STATE_OR_PROVINCE_NAME,
-        'L': NameOID.LOCALITY_NAME,
-        'O': NameOID.ORGANIZATION_NAME,
-        'OU': NameOID.ORGANIZATIONAL_UNIT_NAME,
-        'EMAIL': NameOID.EMAIL_ADDRESS,
-        'DC': NameOID.DOMAIN_COMPONENT,
-    }
-
-    # Order DN components in standard order: C, ST, L, O, OU, CN
-    ordered_keys = ['C', 'ST', 'L', 'O', 'OU', 'CN', 'EMAIL', 'DC']
-    for key in ordered_keys:
-        if key in subject_dn:
-            name_attributes.append(x509.NameAttribute(oid_map[key], subject_dn[key]))
-    
-    # Add any remaining keys not in ordered list
-    for key, value in subject_dn.items():
-        if key not in ordered_keys and key in oid_map:
-            name_attributes.append(x509.NameAttribute(oid_map[key], value))
-
-    subject = issuer = x509.Name(name_attributes)
-
-    # Current time in UTC
+    # Вычисляем даты валидности (в UTC)
     now = datetime.now(timezone.utc)
+    not_valid_before = now
+    not_valid_after = now + timedelta(days=validity_days)
 
-    # Build certificate
+    # Выбираем хэш-алгоритм в зависимости от типа ключа
+    if key_type == 'rsa':
+        hash_algorithm = hashes.SHA256()
+    else:  # ecc with P-384
+        hash_algorithm = hashes.SHA384()
+
+    # Строим сертификат
     builder = x509.CertificateBuilder()
     builder = builder.subject_name(subject)
     builder = builder.issuer_name(issuer)
-    builder = builder.not_valid_before(now)
-    builder = builder.not_valid_after(now + timedelta(days=validity_days))
-    builder = builder.serial_number(generate_serial_number())
+    builder = builder.serial_number(serial_number)
+    builder = builder.not_valid_before(not_valid_before)
+    builder = builder.not_valid_after(not_valid_after)
     builder = builder.public_key(private_key.public_key())
 
-    # Add Basic Constraints (critical for CA certificates)
-    # CA=TRUE means this certificate can sign other certificates
+    # Добавляем Basic Constraints (critical)
     builder = builder.add_extension(
-        x509.BasicConstraints(ca=ca_flag, path_length=None),
+        x509.BasicConstraints(ca=True, path_length=None),
         critical=True
     )
 
-    # Add Key Usage (critical)
-    # For a CA certificate, we need:
-    # - keyCertSign: ability to sign certificates
-    # - cRLSign: ability to sign CRLs
-    # - digitalSignature: optional but recommended
-    key_usage = x509.KeyUsage(
-        digital_signature=ca_flag,      # True for CA
-        content_commitment=False,
-        key_encipherment=False,
-        data_encipherment=False,
-        key_agreement=False,
-        key_cert_sign=ca_flag,          # True for CA - can sign certs
-        crl_sign=ca_flag,               # True for CA - can sign CRLs
-        encipher_only=False,
-        decipher_only=False
-    )
-    builder = builder.add_extension(key_usage, critical=True)
-
-    # Compute and add Subject Key Identifier (SKI)
-    # SKI uniquely identifies the subject's public key
-    ski = compute_ski(private_key.public_key())
+    # Добавляем Key Usage (critical)
     builder = builder.add_extension(
-        x509.SubjectKeyIdentifier(digest=ski),
-        critical=False
-    )
-
-    # For self-signed certificates, Authority Key Identifier = Subject Key Identifier
-    # This links the certificate to its issuer (itself)
-    builder = builder.add_extension(
-        x509.AuthorityKeyIdentifier(
-            key_identifier=ski,
-            authority_cert_issuer=None,
-            authority_cert_serial_number=None
+        x509.KeyUsage(
+            digital_signature=False,
+            content_commitment=False,
+            key_encipherment=False,
+            data_encipherment=False,
+            key_agreement=False,
+            key_cert_sign=True,
+            crl_sign=True,
+            encipher_only=False,
+            decipher_only=False
         ),
-        critical=False
+        critical=True
     )
 
-    # Add Certificate Policies extension (optional but recommended)
-    # This indicates the policy under which the certificate is issued
-    policy_identifier = x509.ObjectIdentifier("2.5.29.32.0")  # anyPolicy
-    builder = builder.add_extension(
-        x509.CertificatePolicies([
-            x509.PolicyInformation(policy_identifier, None)
-        ]),
-        critical=False
-    )
+    # Добавляем Subject Key Identifier
+    ski = x509.SubjectKeyIdentifier.from_public_key(private_key.public_key())
+    builder = builder.add_extension(ski, critical=False)
 
-    # Choose signature hash algorithm based on key type
-    # RSA uses SHA-256 (secure and widely supported)
-    # ECC P-384 uses SHA-384 (matches curve strength)
-    if key_type == 'rsa':
-        hash_alg = hashes.SHA256()
-    else:  # ecc with P-384
-        hash_alg = hashes.SHA384()
+    # Добавляем Authority Key Identifier (self-signed = same as SKI)
+    aki = x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ski)
+    builder = builder.add_extension(aki, critical=False)
 
-    # Sign the certificate with the private key
+    # Подписываем сертификат
     certificate = builder.sign(
         private_key=private_key,
-        algorithm=hash_alg,
+        algorithm=hash_algorithm,
         backend=default_backend()
     )
 
     return certificate
 
 
-def save_certificate(certificate: x509.Certificate, output_path):
+def save_certificate(certificate: x509.Certificate, output_path: Path):
     """
-    Save certificate to file in PEM format.
-
-    PEM format is the standard text-based format for X.509 certificates.
-    The file will have the header "-----BEGIN CERTIFICATE-----".
+    Сохранение сертификата в PEM формате
 
     Args:
-        certificate: X.509 certificate object
-        output_path: Path to save the certificate (can be string or Path object)
-
-    Raises:
-        OSError: If directory cannot be created or file cannot be written
+        certificate: Сертификат X.509
+        output_path: Путь для сохранения
     """
-    # Ensure parent directory exists
-    output_path = Path(output_path) if not hasattr(output_path, 'parent') else output_path
+    # Создаем директорию, если её нет
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Serialize to PEM format
-    pem_data = certificate.public_bytes(Encoding.PEM)
-
-    # Write to file
+    # Сохраняем в PEM формате
+    pem_data = certificate.public_bytes(serialization.Encoding.PEM)
     output_path.write_bytes(pem_data)
 
 
-def load_certificate(cert_path) -> x509.Certificate:
+def load_certificate(cert_path: Path) -> x509.Certificate:
     """
-    Load certificate from PEM file.
+    Загрузка сертификата из PEM файла
 
     Args:
-        cert_path: Path to certificate file (can be string or Path object)
+        cert_path: Путь к файлу сертификата
 
     Returns:
-        X.509 certificate object
-
-    Raises:
-        FileNotFoundError: If certificate file doesn't exist
-        ValueError: If file contains invalid PEM data
+        X.509 сертификат
     """
-    from pathlib import Path
-    cert_path = Path(cert_path)
-    
-    if not cert_path.exists():
-        raise FileNotFoundError(f"Certificate file not found: {cert_path}")
-    
-    cert_data = cert_path.read_bytes()
-    
-    try:
-        return x509.load_pem_x509_certificate(cert_data, backend=default_backend())
-    except ValueError as e:
-        raise ValueError(f"Failed to load certificate from {cert_path}: {str(e)}")
+    pem_data = cert_path.read_bytes()
+    return x509.load_pem_x509_certificate(pem_data, default_backend())
 
 
-def verify_self_signed(certificate: x509.Certificate) -> Tuple[bool, str]:
+def sign_csr(
+        csr: x509.CertificateSigningRequest,
+        ca_cert: x509.Certificate,
+        ca_private_key: Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey],
+        validity_days: int,
+        key_type: str,
+        is_ca: bool = False,
+        path_length: Optional[int] = None,
+        template: Optional[str] = None,
+        san_list: Optional[List[str]] = None,
+        db: Optional['CertificateDatabase'] = None,
+        serial_generator: Optional['SerialNumberGenerator'] = None
+) -> x509.Certificate:
     """
-    Verify that a certificate is self-signed and cryptographically valid.
-
-    Performs the following checks:
-    1. Issuer matches Subject (self-signed condition)
-    2. Cryptographic signature verification
-    3. Basic Constraints (must be a CA)
-    4. Key Usage (must have keyCertSign and cRLSign)
+    Подпись CSR и создание сертификата
 
     Args:
-        certificate: X.509 certificate object
+        csr: CSR для подписи
+        ca_cert: Сертификат CA
+        ca_private_key: Приватный ключ CA
+        validity_days: Срок действия в днях
+        key_type: Тип ключа CA
+        is_ca: Является ли сертификат CA
+        path_length: Ограничение длины пути
+        template: Шаблон для end-entity сертификата
+        san_list: Список SAN
+        db: Опциональное подключение к БД для сохранения сертификата
+        serial_generator: Опциональный генератор серийных номеров
 
     Returns:
-        Tuple of (is_valid, message)
-        - is_valid: True if certificate passes all checks
-        - message: Description of result or error
+        Подписанный сертификат
     """
-    # Check 1: Issuer must equal Subject for self-signed certificates
-    if certificate.issuer != certificate.subject:
-        return False, f"Certificate is not self-signed (issuer != subject)\n  Issuer: {certificate.issuer}\n  Subject: {certificate.subject}"
-    
-    # Get public key from certificate
-    public_key = certificate.public_key()
-    
-    # Check 2: Verify the cryptographic signature
-    try:
-        # The signature is over the TBSCertificate (To Be Signed Certificate) bytes
-        if isinstance(public_key, rsa.RSAPublicKey):
-            public_key.verify(
-                certificate.signature,
-                certificate.tbs_certificate_bytes,
-                certificate.signature_hash_algorithm
-            )
-        elif isinstance(public_key, ec.EllipticCurvePublicKey):
-            public_key.verify(
-                certificate.signature,
-                certificate.tbs_certificate_bytes,
-                certificate.signature_hash_algorithm
-            )
-        else:
-            return False, f"Unsupported key type: {type(public_key).__name__}"
-    except Exception as e:
-        return False, f"Signature verification failed: {str(e)}"
-    
-    # Check 3: Basic Constraints - must be a CA
-    try:
-        basic_constraints = certificate.extensions.get_extension_for_class(
-            x509.BasicConstraints
-        )
-        if not basic_constraints.value.ca:
-            return False, "Certificate is not marked as a Certificate Authority (CA=TRUE)"
-    except x509.ExtensionNotFound:
-        return False, "Basic Constraints extension not found (required for CA certificates)"
-    
-    # Check 4: Key Usage - must have certificate signing and CRL signing capabilities
-    try:
-        key_usage = certificate.extensions.get_extension_for_class(
-            x509.KeyUsage
-        )
-        if not (key_usage.value.key_cert_sign and key_usage.value.crl_sign):
-            missing = []
-            if not key_usage.value.key_cert_sign:
-                missing.append("keyCertSign")
-            if not key_usage.value.crl_sign:
-                missing.append("cRLSign")
-            return False, f"Key Usage missing required capabilities: {', '.join(missing)}"
-    except x509.ExtensionNotFound:
-        return False, "Key Usage extension not found (required for CA certificates)"
-    
-    # All checks passed
-    return True, "Certificate is valid and self-signed (all checks passed)"
+    from cryptography.x509 import SubjectKeyIdentifier, AuthorityKeyIdentifier
+    from .serial import get_serial_generator
 
+    now = datetime.now(timezone.utc)
+    not_valid_after = now + timedelta(days=validity_days)
 
-def get_certificate_details(certificate: x509.Certificate) -> dict:
-    """
-    Extract human-readable details from a certificate.
-
-    Args:
-        certificate: X.509 certificate object
-
-    Returns:
-        Dictionary with certificate details
-    """
-    details = {
-        'subject': str(certificate.subject),
-        'issuer': str(certificate.issuer),
-        'serial_number': f"{certificate.serial_number:x}",
-        'not_valid_before': certificate.not_valid_before_utc.isoformat(),
-        'not_valid_after': certificate.not_valid_after_utc.isoformat(),
-        'signature_algorithm': certificate.signature_algorithm_oid._name,
-        'version': certificate.version.value,
-    }
-    
-    # Add extensions info
-    extensions = {}
-    try:
-        bc = certificate.extensions.get_extension_for_class(x509.BasicConstraints)
-        extensions['basic_constraints'] = {
-            'ca': bc.value.ca,
-            'path_length': bc.value.path_length
-        }
-    except x509.ExtensionNotFound:
-        pass
-    
-    try:
-        ku = certificate.extensions.get_extension_for_class(x509.KeyUsage)
-        extensions['key_usage'] = {
-            'digital_signature': ku.value.digital_signature,
-            'key_cert_sign': ku.value.key_cert_sign,
-            'crl_sign': ku.value.crl_sign,
-        }
-    except x509.ExtensionNotFound:
-        pass
-    
-    try:
-        ski = certificate.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
-        extensions['subject_key_identifier'] = ski.value.digest.hex()
-    except x509.ExtensionNotFound:
-        pass
-    
-    details['extensions'] = extensions
-    
-    return details
-
-
-def compare_key_and_certificate(
-    private_key: Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey],
-    certificate: x509.Certificate
-) -> bool:
-    """
-    Verify that a private key matches a certificate's public key.
-
-    This is useful for testing that the correct key pair is being used.
-
-    Args:
-        private_key: Private key object
-        certificate: X.509 certificate object
-
-    Returns:
-        True if keys match, False otherwise
-    """
-    cert_public_key = certificate.public_key()
-    priv_public_key = private_key.public_key()
-    
-    # Compare based on key type
-    if isinstance(private_key, rsa.RSAPrivateKey):
-        if not isinstance(cert_public_key, rsa.RSAPublicKey):
-            return False
-        return (priv_public_key.public_numbers() == 
-                cert_public_key.public_numbers())
-    elif isinstance(private_key, ec.EllipticCurvePrivateKey):
-        if not isinstance(cert_public_key, ec.EllipticCurvePublicKey):
-            return False
-        return (priv_public_key.public_numbers() == 
-                cert_public_key.public_numbers())
+    # Generate unique serial number
+    if serial_generator:
+        serial_number = serial_generator.generate()
     else:
-        return False
+        gen = get_serial_generator(db)
+        serial_number = gen.generate()
 
+    # Создаем builder
+    builder = x509.CertificateBuilder()
+    builder = builder.subject_name(csr.subject)
+    builder = builder.issuer_name(ca_cert.subject)
+    builder = builder.public_key(csr.public_key())
+    builder = builder.serial_number(serial_number)
+    builder = builder.not_valid_before(now)
+    builder = builder.not_valid_after(not_valid_after)
 
-# Import Path for type hints
-from pathlib import Path
+    # Добавляем SKI и AKI (должны быть всегда)
+    ski = SubjectKeyIdentifier.from_public_key(csr.public_key())
+    builder = builder.add_extension(ski, critical=False)
+
+    ca_ski = ca_cert.extensions.get_extension_for_class(SubjectKeyIdentifier).value
+    aki = AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski)
+    builder = builder.add_extension(aki, critical=False)
+
+    # Добавляем расширения в зависимости от типа сертификата
+    if is_ca:
+        # Basic Constraints для Intermediate CA
+        basic_constraints = x509.BasicConstraints(ca=True, path_length=path_length)
+        builder = builder.add_extension(basic_constraints, critical=True)
+
+        key_usage = x509.KeyUsage(
+            digital_signature=False,
+            content_commitment=False,
+            key_encipherment=False,
+            data_encipherment=False,
+            key_agreement=False,
+            key_cert_sign=True,
+            crl_sign=True,
+            encipher_only=False,
+            decipher_only=False
+        )
+        builder = builder.add_extension(key_usage, critical=True)
+    else:
+        # Используем шаблон для end-entity (без SKI/AKI, они уже добавлены)
+        from .templates import get_template
+        from .san_parser import build_san_extension
+
+        template_obj = get_template(template)
+
+        # Создаем SAN расширение если есть
+        san_extension = None
+        if san_list:
+            san_extension = build_san_extension(san_list, template)
+
+        # Получаем расширения из шаблона (исключая SKI/AKI)
+        extensions = template_obj.get_extensions(
+            csr.public_key(),
+            ca_cert,
+            san_extension
+        )
+
+        # Добавляем расширения из шаблона
+        for ext_name, (ext_value, is_critical) in extensions.items():
+            # Пропускаем SKI и AKI, так как они уже добавлены
+            if ext_name not in ['subject_key_identifier', 'authority_key_identifier']:
+                builder = builder.add_extension(ext_value, is_critical)
+
+    # Выбираем алгоритм подписи
+    if key_type == 'rsa':
+        hash_algorithm = hashes.SHA256()
+    else:
+        hash_algorithm = hashes.SHA384()
+
+    # Подписываем сертификат
+    certificate = builder.sign(
+        private_key=ca_private_key,
+        algorithm=hash_algorithm,
+        backend=default_backend()
+    )
+
+    # Если предоставлена БД, сохраняем сертификат
+    if db:
+        from .serial import get_serial_generator
+        gen = serial_generator or get_serial_generator(db)
+
+        # Получаем PEM представление сертификата
+        cert_pem = certificate.public_bytes(serialization.Encoding.PEM).decode('utf-8')
+
+        # Подготавливаем данные для вставки
+        cert_data = {
+            'serial_hex': gen.to_hex(serial_number),
+            'subject': csr.subject.rfc4514_string(),
+            'issuer': ca_cert.subject.rfc4514_string(),
+            'not_before': now.isoformat(),
+            'not_after': not_valid_after.isoformat(),
+            'cert_pem': cert_pem,
+            'status': 'valid',
+            'created_at': now.isoformat()
+        }
+
+        # Вставляем в базу данных
+        try:
+            db.insert_certificate(cert_data)
+        except Exception as e:
+            # Если вставка в БД не удалась, выбрасываем ошибку
+            raise Exception(f"Failed to insert certificate into database: {e}")
+
+    return certificate
