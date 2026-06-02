@@ -16,7 +16,8 @@ from .logger import setup_logger
 from .csr import generate_csr, save_csr, load_private_key_for_signing, load_csr
 from .certificates import (
     sign_csr, load_certificate, save_certificate,
-    parse_distinguished_name, generate_serial_number
+    parse_distinguished_name, generate_serial_number,
+    create_ocsp_certificate
 )
 from .crypto_utils import (
     generate_rsa_key, generate_ecc_key,
@@ -29,6 +30,7 @@ from .database import CertificateDatabase
 from .serial import SerialNumberGenerator, get_serial_generator
 from .repository import run_repository_server
 from .crl import CRLGenerator
+from .ocsp_responder import run_ocsp_server
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization, hashes
@@ -736,6 +738,107 @@ def cmd_ca_check_revoked(args):
         return 1
 
 
+def cmd_ca_issue_ocsp_cert(args):
+    """Команда: micropki ca issue-ocsp-cert"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        logger.info("=" * 60)
+        logger.info("OCSP Responder Certificate Issuance Started")
+        logger.info("=" * 60)
+
+        # Load CA certificate and key
+        ca_cert = load_certificate(Path(args.ca_cert))
+        ca_passphrase = load_passphrase_from_file(Path(args.ca_pass_file))
+        ca_key = load_private_key_for_signing(Path(args.ca_key), ca_passphrase)
+
+        logger.info(f"Subject: {args.subject}")
+        logger.info(f"Key Type: {args.key_type}")
+        logger.info(f"Key Size: {args.key_size}")
+        logger.info(f"Validity Days: {args.validity_days}")
+
+        # Create OCSP certificate (returns tuple: certificate, private_key)
+        ocsp_cert, ocsp_private_key = create_ocsp_certificate(
+            subject_dn=args.subject,
+            ca_cert=ca_cert,
+            ca_private_key=ca_key,
+            key_type=args.key_type,
+            key_size=args.key_size,
+            validity_days=args.validity_days,
+            san_list=args.san if args.san else None
+        )
+
+        # Save certificate
+        out_dir = Path(args.out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        cert_path = out_dir / 'ocsp.cert.pem'
+        save_certificate(ocsp_cert, cert_path)
+
+        # Save private key (unencrypted for OCSP responder)
+        key_path = out_dir / 'ocsp.key.pem'
+        key_pem = ocsp_private_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption()
+        )
+        key_path.write_bytes(key_pem)
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+
+        logger.info(f"OCSP certificate saved to {cert_path}")
+        logger.info(f"OCSP private key saved to {key_path}")
+        logger.warning(f"Private key stored unencrypted - protect this file!")
+
+        print(f"\n✅ OCSP responder certificate issued successfully!")
+        print(f"   Certificate: {cert_path}")
+        print(f"   Private key: {key_path} (⚠️ UNENCRYPTED)")
+        print(f"   Validity: {args.validity_days} days")
+
+        # Show certificate info
+        print(f"\n📋 Certificate details:")
+        os.system(f"openssl x509 -in {cert_path} -text -noout | grep -E '(Subject:|Not Before|Not After|X509v3 Extended Key Usage)' -A2")
+
+        return 0
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to issue OCSP certificate: {str(e)}")
+            logger.error(traceback.format_exc())
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
+
+def cmd_ocsp_serve(args):
+    """Команда: micropki ocsp serve"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        run_ocsp_server(
+            host=args.host,
+            port=args.port,
+            db_path=Path(args.db_path),
+            ca_cert_path=Path(args.ca_cert),
+            responder_cert_path=Path(args.responder_cert),
+            responder_key_path=Path(args.responder_key),
+            cache_ttl=args.cache_ttl,
+            logger=logger,
+            debug=args.debug
+        )
+        return 0
+
+    except KeyboardInterrupt:
+        print("\n\n🛑 OCSP responder stopped by user")
+        return 0
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to start OCSP responder: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
+
 def main():
     """Главная точка входа"""
     parser = argparse.ArgumentParser(
@@ -775,6 +878,22 @@ def main():
 
   # Generate CRL
   micropki ca gen-crl --ca intermediate --next-update 7
+
+  # Issue OCSP responder certificate
+  micropki ca issue-ocsp-cert \\
+      --ca-cert ./pki/certs/intermediate.cert.pem \\
+      --ca-key ./pki/private/intermediate.key.pem \\
+      --ca-pass-file ./secrets/intermediate.pass \\
+      --subject "CN=OCSP Responder" \\
+      --key-type rsa \\
+      --key-size 2048 \\
+      --san dns:localhost
+
+  # Start OCSP responder
+  micropki ocsp serve \\
+      --ca-cert ./pki/certs/intermediate.cert.pem \\
+      --responder-cert ./pki/certs/ocsp.cert.pem \\
+      --responder-key ./pki/certs/ocsp.key.pem
 
   # Database commands
   micropki db init --db-path ./pki/micropki.db
@@ -873,6 +992,19 @@ def main():
     check_parser.add_argument('--db-path', default='./pki/micropki.db')
     check_parser.add_argument('--log-file')
 
+    # ca issue-ocsp-cert (Sprint 5)
+    ocsp_cert_parser = ca_subparsers.add_parser('issue-ocsp-cert', help='Issue OCSP responder certificate')
+    ocsp_cert_parser.add_argument('--ca-cert', required=True, help='CA certificate path')
+    ocsp_cert_parser.add_argument('--ca-key', required=True, help='CA private key path')
+    ocsp_cert_parser.add_argument('--ca-pass-file', required=True, help='CA passphrase file')
+    ocsp_cert_parser.add_argument('--subject', required=True, help='Distinguished Name')
+    ocsp_cert_parser.add_argument('--key-type', choices=['rsa', 'ecc'], default='rsa')
+    ocsp_cert_parser.add_argument('--key-size', type=int, default=2048, help='Key size (RSA: 2048+, ECC: 256/384)')
+    ocsp_cert_parser.add_argument('--san', action='append', help='Subject Alternative Name (DNS)')
+    ocsp_cert_parser.add_argument('--out-dir', default='./pki/certs', help='Output directory')
+    ocsp_cert_parser.add_argument('--validity-days', type=int, default=365, help='Validity period in days')
+    ocsp_cert_parser.add_argument('--log-file', help='Log file path')
+
     # Subcommand: db
     db_parser = subparsers.add_parser('db', help='Database operations')
     db_subparsers = db_parser.add_subparsers(dest='db_command', help='DB commands')
@@ -895,6 +1027,22 @@ def main():
     repo_serve_parser.add_argument('--debug', action='store_true')
     repo_serve_parser.add_argument('--log-file')
 
+    # Subcommand: ocsp
+    ocsp_parser = subparsers.add_parser('ocsp', help='OCSP responder commands')
+    ocsp_subparsers = ocsp_parser.add_subparsers(dest='ocsp_command', help='OCSP commands')
+    ocsp_subparsers.required = True
+
+    ocsp_serve_parser = ocsp_subparsers.add_parser('serve', help='Start OCSP responder')
+    ocsp_serve_parser.add_argument('--host', default='127.0.0.1')
+    ocsp_serve_parser.add_argument('--port', type=int, default=8081)
+    ocsp_serve_parser.add_argument('--db-path', default='./pki/micropki.db')
+    ocsp_serve_parser.add_argument('--ca-cert', required=True, help='CA certificate path')
+    ocsp_serve_parser.add_argument('--responder-cert', required=True, help='OCSP responder certificate path')
+    ocsp_serve_parser.add_argument('--responder-key', required=True, help='OCSP responder private key path')
+    ocsp_serve_parser.add_argument('--cache-ttl', type=int, default=60, help='Cache TTL in seconds')
+    ocsp_serve_parser.add_argument('--debug', action='store_true')
+    ocsp_serve_parser.add_argument('--log-file')
+
     args = parser.parse_args()
 
     # Route commands
@@ -915,10 +1063,14 @@ def main():
             return cmd_ca_gen_crl(args)
         elif args.ca_command == 'check-revoked':
             return cmd_ca_check_revoked(args)
+        elif args.ca_command == 'issue-ocsp-cert':
+            return cmd_ca_issue_ocsp_cert(args)
     elif args.command == 'db' and args.db_command == 'init':
         return cmd_db_init(args)
     elif args.command == 'repo' and args.repo_command == 'serve':
         return cmd_repo_serve(args)
+    elif args.command == 'ocsp' and args.ocsp_command == 'serve':
+        return cmd_ocsp_serve(args)
 
     parser.print_help()
     return 1

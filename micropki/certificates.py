@@ -3,16 +3,13 @@
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional, Union, List
-from .database import CertificateDatabase
-from .serial import SerialNumberGenerator, get_serial_generator
+from typing import Optional, Union, List, Tuple
 
 from cryptography import x509
 from cryptography.x509.oid import NameOID, ExtendedKeyUsageOID
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa, ec
 from cryptography.hazmat.backends import default_backend
-
 
 
 def parse_distinguished_name(subject_string: str) -> x509.Name:
@@ -84,10 +81,10 @@ def generate_serial_number() -> int:
 
 
 def create_self_signed_certificate(
-        subject_dn: str,
-        private_key: Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey],
-        validity_days: int,
-        key_type: str
+    subject_dn: str,
+    private_key: Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey],
+    validity_days: int,
+    key_type: str
 ) -> x509.Certificate:
     """
     Создание самоподписанного сертификата Root CA
@@ -199,17 +196,17 @@ def load_certificate(cert_path: Path) -> x509.Certificate:
 
 
 def sign_csr(
-        csr: x509.CertificateSigningRequest,
-        ca_cert: x509.Certificate,
-        ca_private_key: Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey],
-        validity_days: int,
-        key_type: str,
-        is_ca: bool = False,
-        path_length: Optional[int] = None,
-        template: Optional[str] = None,
-        san_list: Optional[List[str]] = None,
-        db: Optional['CertificateDatabase'] = None,
-        serial_generator: Optional['SerialNumberGenerator'] = None
+    csr: x509.CertificateSigningRequest,
+    ca_cert: x509.Certificate,
+    ca_private_key: Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey],
+    validity_days: int,
+    key_type: str,
+    is_ca: bool = False,
+    path_length: Optional[int] = None,
+    template: Optional[str] = None,
+    san_list: Optional[List[str]] = None,
+    db: Optional['CertificateDatabase'] = None,
+    serial_generator: Optional['SerialNumberGenerator'] = None
 ) -> x509.Certificate:
     """
     Подпись CSR и создание сертификата
@@ -344,3 +341,124 @@ def sign_csr(
             raise Exception(f"Failed to insert certificate into database: {e}")
 
     return certificate
+
+
+def create_ocsp_certificate(
+    subject_dn: str,
+    ca_cert: x509.Certificate,
+    ca_private_key: Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey],
+    key_type: str,
+    key_size: int,
+    validity_days: int,
+    san_list: Optional[List[str]] = None
+) -> Tuple[x509.Certificate, Union[rsa.RSAPrivateKey, ec.EllipticCurvePrivateKey]]:
+    """
+    Создание OCSP responder сертификата
+
+    Args:
+        subject_dn: Distinguished Name
+        ca_cert: CA сертификат
+        ca_private_key: Приватный ключ CA
+        key_type: Тип ключа ('rsa' или 'ecc')
+        key_size: Размер ключа (RSA: 2048+, ECC: 256 или 384)
+        validity_days: Срок действия в днях
+        san_list: Список SAN (опционально, для DNS имени OCSP responder)
+
+    Returns:
+        Кортеж (сертификат, приватный ключ)
+    """
+    # Генерируем ключевую пару для OCSP responder
+    if key_type == 'rsa':
+        if key_size < 2048:
+            raise ValueError(f"RSA key size must be at least 2048 bits, got {key_size}")
+        private_key = rsa.generate_private_key(
+            public_exponent=65537,
+            key_size=key_size,
+            backend=default_backend()
+        )
+    elif key_type == 'ecc':
+        if key_size == 256:
+            curve = ec.SECP256R1()
+        elif key_size == 384:
+            curve = ec.SECP384R1()
+        else:
+            raise ValueError(f"Unsupported ECC key size: {key_size}. Use 256 or 384")
+        private_key = ec.generate_private_key(curve, backend=default_backend())
+    else:
+        raise ValueError(f"Unsupported key type: {key_type}. Use 'rsa' or 'ecc'")
+
+    now = datetime.now(timezone.utc)
+    not_valid_after = now + timedelta(days=validity_days)
+
+    # Генерируем серийный номер
+    serial_number = generate_serial_number()
+
+    # Создаем builder для сертификата
+    builder = x509.CertificateBuilder()
+    builder = builder.subject_name(parse_distinguished_name(subject_dn))
+    builder = builder.issuer_name(ca_cert.subject)
+    builder = builder.public_key(private_key.public_key())
+    builder = builder.serial_number(serial_number)
+    builder = builder.not_valid_before(now)
+    builder = builder.not_valid_after(not_valid_after)
+
+    # Basic Constraints: CA=FALSE, critical
+    builder = builder.add_extension(
+        x509.BasicConstraints(ca=False, path_length=None),
+        critical=True
+    )
+
+    # Key Usage: digitalSignature only, critical
+    builder = builder.add_extension(
+        x509.KeyUsage(
+            digital_signature=True,
+            content_commitment=False,
+            key_encipherment=False,
+            data_encipherment=False,
+            key_agreement=False,
+            key_cert_sign=False,
+            crl_sign=False,
+            encipher_only=False,
+            decipher_only=False
+        ),
+        critical=True
+    )
+
+    # Extended Key Usage: OCSPSigning (1.3.6.1.5.5.7.3.9)
+    builder = builder.add_extension(
+        x509.ExtendedKeyUsage([ExtendedKeyUsageOID.OCSP_SIGNING]),
+        critical=False
+    )
+
+    # Subject Key Identifier
+    ski = x509.SubjectKeyIdentifier.from_public_key(private_key.public_key())
+    builder = builder.add_extension(ski, critical=False)
+
+    # Authority Key Identifier (from CA)
+    ca_ski = ca_cert.extensions.get_extension_for_class(
+        x509.SubjectKeyIdentifier
+    ).value
+    aki = x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski)
+    builder = builder.add_extension(aki, critical=False)
+
+    # Subject Alternative Name (если указан)
+    if san_list:
+        from .san_parser import build_san_extension
+        # Для OCSP используем template 'client' для разрешенных типов SAN
+        san_extension = build_san_extension(san_list, 'client')
+        builder = builder.add_extension(san_extension, critical=False)
+
+    # Определяем алгоритм подписи
+    if isinstance(ca_private_key, rsa.RSAPrivateKey):
+        hash_algorithm = hashes.SHA256()
+    else:
+        hash_algorithm = hashes.SHA384()
+
+    # Подписываем сертификат
+    certificate = builder.sign(
+        private_key=ca_private_key,
+        algorithm=hash_algorithm,
+        backend=default_backend()
+    )
+
+    return certificate, private_key
