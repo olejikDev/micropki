@@ -23,7 +23,7 @@ from .revocation_check import RevocationChecker
 def generate_csr(
     subject_dn: str,
     key_type: str = 'rsa',
-    key_size: int = 2048,
+    key_size: int = 2048,  # <-- добавить этот параметр
     san_list: Optional[List[str]] = None,
     out_key: Path = None,
     out_csr: Path = None,

@@ -147,9 +147,9 @@ def cmd_ca_issue_intermediate(args):
         logger.info(f"Generating {args.key_type.upper()} key pair for Intermediate CA")
 
         if args.key_type == 'rsa':
-            intermediate_key = generate_rsa_key(4096)
+            intermediate_key = generate_rsa_key(args.key_size)
         else:
-            intermediate_key = generate_ecc_key(384)
+            intermediate_key = generate_ecc_key(args.key_size)
 
         intermediate_passphrase = load_passphrase_from_file(Path(args.passphrase_file))
         encrypted_key = encrypt_private_key(intermediate_key, intermediate_passphrase, args.key_type)
@@ -159,12 +159,13 @@ def cmd_ca_issue_intermediate(args):
         logger.info(f"Intermediate CA private key saved to {key_path}")
 
         logger.info("Generating CSR for Intermediate CA")
+        # ИСПРАВЛЕНО: используем intermediate_key вместо private_key
         csr = generate_csr(
             subject_dn=args.subject,
-            private_key=private_key,
-            key_type='rsa',
-            ca=False,
-            path_length=None
+            private_key=intermediate_key,
+            key_type=args.key_type,
+            ca=True,
+            path_length=args.pathlen
         )
 
         csr_dir = out_dir / 'csrs'
@@ -212,7 +213,6 @@ def cmd_ca_issue_intermediate(args):
             logger.error(traceback.format_exc())
         print(f"\n❌ Error: {str(e)}", file=sys.stderr)
         return 1
-
 
 def cmd_ca_issue_cert(args):
     """Команда: micropki ca issue-cert"""
@@ -1311,6 +1311,22 @@ def cmd_audit_detect_anomalies(args):
             print(f"\n❌ Error: {str(e)}", file=sys.stderr)
             return 1
 
+
+def cmd_demo_run(args):
+    """Команда: micropki demo run - запуск демо-скрипта"""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    demo_script = Path(__file__).parent.parent / 'demo.sh'
+
+    if not demo_script.exists():
+        print("❌ Demo script not found. Run from project root.", file=sys.stderr)
+        return 1
+
+    result = subprocess.run([str(demo_script)], capture_output=False)
+    return result.returncode
+
 def main():
     """Главная точка входа"""
     parser = argparse.ArgumentParser(
@@ -1603,6 +1619,14 @@ def main():
     detect_parser.add_argument('--out-dir', default='./pki', help='PKI directory')
     detect_parser.add_argument('--log-file')
 
+    # Subcommand: demo
+    demo_parser = subparsers.add_parser('demo', help='Demo commands')
+    demo_subparsers = demo_parser.add_subparsers(dest='demo_command')
+    demo_subparsers.required = True
+
+    demo_run_parser = demo_subparsers.add_parser('run', help='Run complete demo')
+    demo_run_parser.add_argument('--log-file', help='Log file path')
+
     args = parser.parse_args()
 
     # Route commands
@@ -1649,6 +1673,8 @@ def main():
             return cmd_audit_verify(args)
         elif args.audit_command == 'detect-anomalies':
             return cmd_audit_detect_anomalies(args)
+        elif args.command == 'demo' and args.demo_command == 'run':
+            return cmd_demo_run(args)
 
     parser.print_help()
     return 1

@@ -1,8 +1,8 @@
-"""OCSP responder HTTP server"""
+"""OCSP responder HTTP server - JSON only"""
 
 import logging
 from pathlib import Path
-from flask import Flask, request, jsonify, Response
+from flask import Flask, request, jsonify
 
 from .database import CertificateDatabase
 from .certificates import load_certificate
@@ -29,37 +29,22 @@ def create_ocsp_app(
 
     @app.route('/ocsp', methods=['POST'])
     def ocsp_post():
-        """POST endpoint for OCSP requests - supports both JSON and DER"""
-        content_type = request.headers.get('Content-Type', '')
-
-        if content_type == 'application/ocsp-request':
-            # Handle DER OCSP request (for OpenSSL compatibility)
-            der_data = request.get_data()
-            if not der_data:
-                return "Empty request\n", 400
-
-            response_der = responder.handle_der_request(der_data, request.remote_addr)
-            if response_der:
-                return Response(response_der, status=200, mimetype='application/ocsp-response')
-            else:
-                return "Error processing request\n", 500
-        else:
-            # Handle JSON request (our simplified API)
-            data = request.get_json()
-            if not data or 'serial' not in data:
-                return jsonify({'error': 'Missing serial parameter'}), 400
-            result = responder.get_status_json(data['serial'], request.remote_addr)
-            return jsonify(result)
+        """POST endpoint for JSON requests"""
+        data = request.get_json()
+        if not data or 'serial' not in data:
+            return jsonify({'error': 'Missing serial parameter'}), 400
+        result = responder.handle_json_request(data['serial'], request.remote_addr)
+        return jsonify(result)
 
     @app.route('/ocsp/<serial_hex>', methods=['GET'])
     def ocsp_get(serial_hex):
-        """GET endpoint for JSON status"""
-        result = responder.get_status_json(serial_hex, request.remote_addr)
+        """GET endpoint for JSON status with Nonce"""
+        result = responder.handle_json_request(serial_hex, request.remote_addr)
         return jsonify(result)
 
     @app.route('/health', methods=['GET'])
     def health():
-        return jsonify({'status': 'healthy', 'service': 'OCSP Responder'}), 200
+        return jsonify({'status': 'healthy', 'service': 'OCSP Responder', 'nonce_support': True}), 200
 
     @app.errorhandler(404)
     def not_found(error):
@@ -91,6 +76,7 @@ def run_ocsp_server(
 
     logger.info(f"[OCSP] Starting OCSP responder on {host}:{port}")
     logger.info(f"[OCSP] Database: {db_path_abs}")
+    logger.info(f"[OCSP] Nonce support: enabled (JSON API)")
 
     app = create_ocsp_app(db_path_abs, ca_cert_path_abs, responder_cert_path_abs,
                           responder_key_path_abs, cache_ttl, logger)
