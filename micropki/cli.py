@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""
-MicroPKI - Minimal Public Key Infrastructure Tool
-Command Line Interface for Root CA, Intermediate CA, and Certificate Management
-"""
-
 import sys
 import argparse
 import os
@@ -31,7 +26,10 @@ from .serial import SerialNumberGenerator, get_serial_generator
 from .repository import run_repository_server
 from .crl import CRLGenerator
 from .ocsp_responder import run_ocsp_server
-from .client import generate_csr, request_certificate, validate_certificate, check_revocation_status
+from .client import request_certificate, validate_certificate, check_revocation_status  # убрали generate_csr
+from .audit import AuditLogger
+from .compromise import CompromiseManager
+from .ratelimit import RateLimiter
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization, hashes
@@ -163,10 +161,10 @@ def cmd_ca_issue_intermediate(args):
         logger.info("Generating CSR for Intermediate CA")
         csr = generate_csr(
             subject_dn=args.subject,
-            private_key=intermediate_key,
-            key_type=args.key_type,
-            ca=True,
-            path_length=args.pathlen
+            private_key=private_key,
+            key_type='rsa',
+            ca=False,
+            path_length=None
         )
 
         csr_dir = out_dir / 'csrs'
@@ -218,10 +216,27 @@ def cmd_ca_issue_intermediate(args):
 
 def cmd_ca_issue_cert(args):
     """Команда: micropki ca issue-cert"""
-    logger = None
+    logger = setup_logger(args.log_file)
+
+    # Initialize audit before operation
+    out_dir = Path(args.out_dir).parent
+    audit_dir = out_dir / 'audit'
+    audit = None
+    if audit_dir.exists():
+        from .audit import AuditLogger
+        audit = AuditLogger(audit_dir, logger)
+        audit.audit(
+            operation="issue_certificate",
+            status="started",
+            message=f"Starting certificate issuance for {args.subject}",
+            metadata={
+                "subject": args.subject,
+                "template": args.template,
+                "validity_days": args.validity_days
+            }
+        )
 
     try:
-        logger = setup_logger(args.log_file)
         logger.info("=" * 60)
         logger.info(f"Certificate Issuance Started (Template: {args.template})")
         logger.info("=" * 60)
@@ -260,6 +275,72 @@ def cmd_ca_issue_cert(args):
                 db = CertificateDatabase(db_path)
                 logger.info(f"Database connection established: {db_path}")
 
+        # Parse SAN list
+        san_list = []
+        if args.san:
+            for san in args.san:
+                san_list.append(san)
+
+        validate_san_requirements(san_list, args.template)
+
+        # ========== POLICY ENFORCEMENT ==========
+        from .policy import PolicyEnforcer
+
+        # Determine key size and type
+        key_size = 2048
+        key_type = 'rsa'
+
+        if args.csr:
+            csr = load_csr(Path(args.csr))
+            public_key = csr.public_key()
+            if hasattr(public_key, 'key_size'):
+                key_size = public_key.key_size
+            if isinstance(public_key, rsa.RSAPublicKey):
+                key_type = 'rsa'
+            else:
+                key_type = 'ecc'
+        else:
+            key_size = 2048
+            key_type = 'rsa'
+
+        policy_enforcer = PolicyEnforcer()
+        san_tuples = []
+        for san in san_list:
+            if ':' in san:
+                san_type, san_value = san.split(':', 1)
+                san_tuples.append((san_type, san_value))
+
+        is_valid, errors = policy_enforcer.enforce(
+            key_type=key_type,
+            key_size=key_size,
+            validity_days=args.validity_days,
+            cert_type='end_entity',
+            template=args.template,
+            san_list=san_tuples if san_tuples else None,
+            csr=csr if args.csr else None
+        )
+
+        if not is_valid:
+            error_msg = "; ".join(errors)
+            logger.error(f"Policy violation: {error_msg}")
+            print(f"\n❌ Policy violation: {error_msg}", file=sys.stderr)
+
+            if audit:
+                audit.audit(
+                    operation="issue_certificate",
+                    status="failure",
+                    message=f"Policy violation: {error_msg}",
+                    metadata={
+                        "subject": args.subject,
+                        "template": args.template,
+                        "validity_days": args.validity_days,
+                        "errors": errors
+                    }
+                )
+            return 1
+        # ========== END POLICY ENFORCEMENT ==========
+
+        # Continue with certificate issuance
         if args.csr:
             logger.info(f"Loading CSR from {args.csr}")
             csr = load_csr(Path(args.csr))
@@ -292,16 +373,10 @@ def cmd_ca_issue_cert(args):
                 subject_dn=args.subject,
                 private_key=private_key,
                 key_type='rsa',
-                ca=False
+                ca=False,
+                path_length=None
             )
             cert_name = safe_name
-
-        san_list = []
-        if args.san:
-            for san in args.san:
-                san_list.append(san)
-
-        validate_san_requirements(san_list, args.template)
 
         san_extension = None
         if san_list:
@@ -311,7 +386,6 @@ def cmd_ca_issue_cert(args):
 
         ca_key_type = 'rsa' if hasattr(ca_key, 'key_size') else 'ecc'
 
-        # Create serial generator with DB
         serial_gen = None
         if db:
             serial_gen = SerialNumberGenerator(db)
@@ -348,12 +422,39 @@ def cmd_ca_issue_cert(args):
         print(f"   Serial: {format(certificate.serial_number, 'x').upper()}")
         print("\n📝 Remember to protect the private key file!\n")
 
+        # After successful issuance - audit success
+        if audit:
+            audit.audit(
+                operation="issue_certificate",
+                status="success",
+                message=f"Certificate issued for {args.subject}",
+                metadata={
+                    "serial": format(certificate.serial_number, 'x').upper(),
+                    "subject": args.subject,
+                    "template": args.template
+                }
+            )
+
         return 0
 
     except Exception as e:
         if logger:
             logger.error(f"Failed to issue certificate: {str(e)}")
             logger.error(traceback.format_exc())
+
+        # Audit failure
+        if audit:
+            audit.audit(
+                operation="issue_certificate",
+                status="failure",
+                message=f"Certificate issuance failed: {str(e)}",
+                metadata={
+                    "subject": args.subject,
+                    "template": args.template,
+                    "error": str(e)
+                }
+            )
+
         print(f"\n❌ Error: {str(e)}", file=sys.stderr)
         return 1
 
@@ -553,13 +654,19 @@ def cmd_repo_serve(args):
             print(f"❌ Certificate directory not found: {cert_dir}", file=sys.stderr)
             return 1
 
+        # Получаем значения rate_limit и rate_burst из args
+        rate_limit = getattr(args, 'rate_limit', 0)
+        rate_burst = getattr(args, 'rate_burst', 10)
+
         run_repository_server(
             host=args.host,
             port=args.port,
             db_path=db_path,
             cert_dir=cert_dir,
             logger=logger,
-            debug=args.debug
+            debug=args.debug,
+            rate_limit=rate_limit,
+            rate_burst=rate_burst
         )
 
         return 0
@@ -570,9 +677,9 @@ def cmd_repo_serve(args):
     except Exception as e:
         if logger:
             logger.error(f"Failed to start repository server: {str(e)}")
+            logger.error(traceback.format_exc())
         print(f"\n❌ Error: {str(e)}", file=sys.stderr)
         return 1
-
 
 def cmd_ca_revoke(args):
     """Команда: micropki ca revoke <serial>"""
@@ -738,6 +845,74 @@ def cmd_ca_check_revoked(args):
         print(f"\n❌ Error: {str(e)}", file=sys.stderr)
         return 1
 
+
+def cmd_ca_compromise(args):
+    """Команда: micropki ca compromise"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        # Initialize database
+        db_path = Path(args.db_path)
+        if not db_path.exists():
+            print(f"❌ Database not found: {db_path}", file=sys.stderr)
+            return 1
+
+        db = CertificateDatabase(db_path)
+
+        # Load certificate
+        cert_path = Path(args.cert)
+        if not cert_path.exists():
+            print(f"❌ Certificate not found: {cert_path}", file=sys.stderr)
+            return 1
+
+        from .certificates import load_certificate
+        cert = load_certificate(cert_path)
+        serial = format(cert.serial_number, 'X').upper()
+
+        # Confirm if not forced
+        if not args.force:
+            print(f"⚠️  WARNING: You are about to mark certificate {serial} as compromised")
+            response = input("   Are you sure? (yes/no): ")
+            if response.lower() != 'yes':
+                print("Aborted")
+                return 0
+
+        # Create compromise manager
+        comp_mgr = CompromiseManager(db, logger)
+
+        # Mark as compromised and revoke
+        success = comp_mgr.revoke_compromised_certificate(serial, args.reason, db)
+
+        if success:
+            # Log to audit
+            out_dir = Path(args.out_dir) if args.out_dir else Path('./pki')
+            audit_dir = out_dir / 'audit'
+            if audit_dir.exists():
+                audit = AuditLogger(audit_dir, logger)
+                audit.audit(
+                    operation="compromise",
+                    status="success",
+                    message=f"Certificate {serial} marked as compromised",
+                    metadata={"serial": serial, "reason": args.reason}
+                )
+
+            print(f"\n✅ Certificate {serial} marked as compromised and revoked")
+            print(f"   Reason: {args.reason}")
+
+            # Check if certificate was actually revoked
+            cert_record = db.get_certificate_by_serial(serial)
+            if cert_record and cert_record['status'] == 'revoked':
+                print(f"   Status: revoked")
+        else:
+            print(f"\n⚠️  Certificate {serial} was already revoked or compromised")
+
+        return 0
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to compromise certificate: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
 
 def cmd_ca_issue_ocsp_cert(args):
     """Команда: micropki ca issue-ocsp-cert"""
@@ -991,6 +1166,151 @@ def cmd_client_check_status(args):
         print(f"\n❌ Error: {str(e)}", file=sys.stderr)
         return 1
 
+
+def cmd_audit_query(args):
+    """Команда: micropki audit query"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        out_dir = Path(args.out_dir) if args.out_dir else Path('./pki')
+        audit_dir = out_dir / 'audit'
+
+        if not audit_dir.exists():
+            print(f"❌ Audit log not found: {audit_dir}", file=sys.stderr)
+            return 1
+
+        audit = AuditLogger(audit_dir, logger)
+
+        entries = audit.query(
+            from_time=getattr(args, 'from_time', None),
+            to_time=getattr(args, 'to_time', None),
+            level=getattr(args, 'level', None),
+            operation=getattr(args, 'operation', None),
+            serial=getattr(args, 'serial', None),
+            limit=getattr(args, 'limit', 100)
+        )
+
+        if getattr(args, 'verify', False):
+            is_valid, corrupted_idx = audit.verify()
+            if not is_valid:
+                print(f"⚠️  Audit log tampering detected at entry {corrupted_idx}!", file=sys.stderr)
+                if getattr(args, 'format', 'table') != 'json':
+                    return 1
+            else:
+                print("✅ Audit log integrity verified", file=sys.stderr)
+
+        output_format = getattr(args, 'format', 'table')
+
+        if output_format == 'json':
+            import json
+            print(json.dumps(entries, indent=2))
+        elif output_format == 'csv':
+            import csv
+            if entries:
+                writer = csv.DictWriter(sys.stdout, fieldnames=entries[0].keys())
+                writer.writeheader()
+                writer.writerows(entries)
+        else:
+            print("\n" + "=" * 120)
+            print(f"{'Timestamp':<30} {'Level':<8} {'Operation':<20} {'Status':<10} {'Message':<40}")
+            print("=" * 120)
+            for entry in entries[:args.limit]:
+                ts = entry['timestamp'][:19]
+                level = entry['level'][:8]
+                op = entry['operation'][:20]
+                status = entry['status'][:10]
+                msg = entry['message'][:40]
+                print(f"{ts:<30} {level:<8} {op:<20} {status:<10} {msg:<40}")
+            print("=" * 120)
+            print(f"Total: {len(entries)} entries\n")
+
+        return 0
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to query audit log: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
+
+def cmd_audit_verify(args):
+    """Команда: micropki audit verify"""
+    logger = setup_logger(args.log_file)
+
+    try:
+        out_dir = Path(args.out_dir) if args.out_dir else Path('./pki')
+        audit_dir = out_dir / 'audit'
+
+        if not audit_dir.exists():
+            print(f"❌ Audit log not found: {audit_dir}", file=sys.stderr)
+            return 1
+
+        audit = AuditLogger(audit_dir, logger)
+        is_valid, corrupted_idx = audit.verify()
+
+        if is_valid:
+            print("✅ Audit log integrity verified - no tampering detected")
+            return 0
+        else:
+            print(f"❌ Audit log tampering detected at entry {corrupted_idx}!", file=sys.stderr)
+            return 1
+
+    except Exception as e:
+        if logger:
+            logger.error(f"Failed to verify audit log: {str(e)}")
+        print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+        return 1
+
+def cmd_audit_detect_anomalies(args):
+        """Команда: micropki audit detect-anomalies"""
+        logger = setup_logger(args.log_file)
+
+        try:
+            out_dir = Path(args.out_dir) if args.out_dir else Path('./pki')
+            audit_dir = out_dir / 'audit'
+
+            if not audit_dir.exists():
+                print(f"❌ Audit log not found: {audit_dir}", file=sys.stderr)
+                return 1
+
+            audit = AuditLogger(audit_dir, logger)
+            result = audit.detect_anomalies(
+                threshold=args.threshold,
+                hours=args.hours
+            )
+
+            if args.format == 'json':
+                import json
+                print(json.dumps(result, indent=2))
+            else:
+                print("\n" + "=" * 60)
+                print("ANOMALY DETECTION REPORT")
+                print("=" * 60)
+                print(f"Window: last {args.hours} hours")
+                print(f"Threshold: {args.threshold} events per operation")
+                print("-" * 60)
+                print("STATISTICS:")
+                for op, count in result['statistics'].items():
+                    print(f"  {op}: {count}")
+                print(f"\nUnique certificates: {result['unique_serials']}")
+
+                if result['anomalies_detected']:
+                    print("\n⚠️  ANOMALIES DETECTED:")
+                    for anomaly in result['anomalies']:
+                        print(
+                            f"  - {anomaly['operation']}: {anomaly['count']} events (threshold: {anomaly['threshold']})")
+                else:
+                    print("\n✅ No anomalies detected")
+                print("=" * 60)
+
+            return 0
+
+        except Exception as e:
+            if logger:
+                logger.error(f"Failed to detect anomalies: {str(e)}")
+            print(f"\n❌ Error: {str(e)}", file=sys.stderr)
+            return 1
+
 def main():
     """Главная точка входа"""
     parser = argparse.ArgumentParser(
@@ -1178,7 +1498,10 @@ def main():
     repo_serve_parser.add_argument('--cert-dir', default='./pki/certs')
     repo_serve_parser.add_argument('--debug', action='store_true')
     repo_serve_parser.add_argument('--log-file')
-
+    repo_serve_parser.add_argument('--rate-limit', type=float, default=0,
+                                   help='Requests per second per client (0 = disabled)')
+    repo_serve_parser.add_argument('--rate-burst', type=int, default=10,
+                                   help='Maximum burst size')
     # Subcommand: ocsp
     ocsp_parser = subparsers.add_parser('ocsp', help='OCSP responder commands')
     ocsp_subparsers = ocsp_parser.add_subparsers(dest='ocsp_command', help='OCSP commands')
@@ -1239,6 +1562,47 @@ def main():
     check_status_parser.add_argument('--ocsp-url', help='OCSP URL (overrides AIA)')
     check_status_parser.add_argument('--log-file')
 
+    # Subcommand: audit
+    audit_parser = subparsers.add_parser('audit', help='Audit log commands')
+    audit_subparsers = audit_parser.add_subparsers(dest='audit_command', help='Audit commands')
+    audit_subparsers.required = True
+
+    # audit query
+    query_parser = audit_subparsers.add_parser('query', help='Query audit logs')
+    query_parser.add_argument('--from', dest='from_time', help='Start timestamp (ISO 8601)')
+    query_parser.add_argument('--to', dest='to_time', help='End timestamp (ISO 8601)')
+    query_parser.add_argument('--level', choices=['INFO', 'WARNING', 'ERROR', 'AUDIT'], help='Log level')
+    query_parser.add_argument('--operation', help='Operation type filter')
+    query_parser.add_argument('--serial', help='Certificate serial filter')
+    query_parser.add_argument('--format', choices=['table', 'json', 'csv'], default='table')
+    query_parser.add_argument('--limit', type=int, default=100)
+    query_parser.add_argument('--verify', action='store_true', help='Verify integrity')
+    query_parser.add_argument('--out-dir', default='./pki', help='PKI directory')
+    query_parser.add_argument('--log-file')
+
+    # audit verify
+    verify_parser = audit_subparsers.add_parser('verify', help='Verify audit log integrity')
+    verify_parser.add_argument('--out-dir', default='./pki', help='PKI directory')
+    verify_parser.add_argument('--log-file')
+
+    # ca compromise (Sprint 7)
+    compromise_parser = ca_subparsers.add_parser('compromise', help='Mark certificate as compromised')
+    compromise_parser.add_argument('--cert', required=True, help='Certificate file path')
+    compromise_parser.add_argument('--reason', default='keyCompromise', help='Compromise reason')
+    compromise_parser.add_argument('--force', action='store_true', help='Skip confirmation')
+    compromise_parser.add_argument('--db-path', default='./pki/micropki.db')
+    compromise_parser.add_argument('--out-dir', default='./pki', help='PKI directory')
+    compromise_parser.add_argument('--intermediate-pass-file', help='Intermediate CA passphrase file')
+    compromise_parser.add_argument('--log-file')
+
+    # audit detect-anomalies
+    detect_parser = audit_subparsers.add_parser('detect-anomalies', help='Detect anomalies in audit log')
+    detect_parser.add_argument('--threshold', type=int, default=10, help='Event threshold per hour')
+    detect_parser.add_argument('--hours', type=int, default=1, help='Time window in hours')
+    detect_parser.add_argument('--format', choices=['text', 'json'], default='text')
+    detect_parser.add_argument('--out-dir', default='./pki', help='PKI directory')
+    detect_parser.add_argument('--log-file')
+
     args = parser.parse_args()
 
     # Route commands
@@ -1261,6 +1625,8 @@ def main():
             return cmd_ca_check_revoked(args)
         elif args.ca_command == 'issue-ocsp-cert':
             return cmd_ca_issue_ocsp_cert(args)
+        elif args.ca_command == 'compromise':  # Добавьте эту строку
+            return cmd_ca_compromise(args)
     elif args.command == 'db' and args.db_command == 'init':
         return cmd_db_init(args)
     elif args.command == 'repo' and args.repo_command == 'serve':
@@ -1276,6 +1642,13 @@ def main():
             return cmd_client_validate(args)
         elif args.client_command == 'check-status':
             return cmd_client_check_status(args)
+    elif args.command == 'audit':
+        if args.audit_command == 'query':
+            return cmd_audit_query(args)
+        elif args.audit_command == 'verify':
+            return cmd_audit_verify(args)
+        elif args.audit_command == 'detect-anomalies':
+            return cmd_audit_detect_anomalies(args)
 
     parser.print_help()
     return 1

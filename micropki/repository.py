@@ -16,12 +16,15 @@ from .database import CertificateDatabase
 from .certificates import load_certificate, save_certificate
 from .csr import load_private_key_for_signing
 from .serial import SerialNumberGenerator
+from .ratelimit import RateLimiter
 
 
 def create_repository_app(
     db: CertificateDatabase,
     cert_dir: Path,
-    logger: logging.Logger
+    logger: logging.Logger,
+    rate_limit: float = 0,
+    rate_burst: int = 10
 ) -> Flask:
     """
     Create Flask application for certificate repository
@@ -30,6 +33,8 @@ def create_repository_app(
         db: Certificate database instance
         cert_dir: Directory containing CA certificates
         logger: Logger instance
+        rate_limit: Requests per second per client (0 = disabled)
+        rate_burst: Maximum burst size
 
     Returns:
         Flask application
@@ -40,6 +45,31 @@ def create_repository_app(
     # Convert to absolute path and resolve
     cert_dir_abs = Path(cert_dir).resolve()
     logger.info(f"[HTTP] Certificate directory (absolute): {cert_dir_abs}")
+
+    # Initialize rate limiter
+    from .ratelimit import RateLimiter
+    rate_limiter = RateLimiter(rate_limit, rate_burst) if rate_limit > 0 else None
+
+    def check_rate_limit():
+        """Check if request is allowed by rate limiter"""
+        if rate_limiter:
+            client_ip = request.remote_addr
+            allowed, retry_after = rate_limiter.is_allowed(client_ip)
+            if not allowed:
+                logger.warning(f"[HTTP] Rate limit exceeded for {client_ip}")
+                return Response(
+                    f"Rate limit exceeded. Retry after {retry_after} seconds.\n",
+                    status=429,
+                    headers={'Retry-After': str(retry_after)}
+                )
+        return None
+
+    @app.before_request
+    def before_request():
+        """Apply rate limiting before each request"""
+        response = check_rate_limit()
+        if response:
+            return response
 
     @app.before_request
     def log_request():
@@ -190,14 +220,6 @@ def create_repository_app(
         Returns:
             PEM-encoded certificate
         """
-        # API Key authentication - DISABLED for Sprint 6 demo
-        # In production, uncomment the following lines:
-        # api_key = request.headers.get('X-API-Key')
-        # expected_key = os.environ.get('MICROPKI_API_KEY', 'changeme')
-        # if api_key != expected_key:
-        #     logger.warning(f"[HTTP] Invalid API key from {request.remote_addr}")
-        #     return "Unauthorized\n", 401
-
         try:
             template = request.args.get('template', 'server')
             if template not in ['server', 'client', 'code_signing']:
@@ -370,7 +392,7 @@ def create_repository_app(
         """Root endpoint with API information"""
         return jsonify({
             'name': 'MicroPKI Repository',
-            'version': '0.6.0',
+            'version': '0.7.0',
             'endpoints': {
                 'GET /health': 'Health check',
                 'GET /stats': 'Database statistics',
@@ -401,24 +423,15 @@ def create_repository_app(
 
 
 def run_repository_server(
-    host: str,
-    port: int,
-    db_path: Path,
-    cert_dir: Path,
-    logger: logging.Logger,
-    debug: bool = False
+        host: str,
+        port: int,
+        db_path: Path,
+        cert_dir: Path,
+        logger: logging.Logger,
+        debug: bool = False,
+        rate_limit: float = 0,
+        rate_burst: int = 10
 ):
-    """
-    Run the repository HTTP server
-
-    Args:
-        host: Bind address
-        port: TCP port
-        db_path: Path to SQLite database
-        cert_dir: Directory with CA certificates
-        logger: Logger instance
-        debug: Enable debug mode
-    """
     # Convert to absolute paths
     db_path_abs = Path(db_path).resolve()
     cert_dir_abs = Path(cert_dir).resolve()
@@ -426,16 +439,21 @@ def run_repository_server(
     logger.info(f"[HTTP] Database path (absolute): {db_path_abs}")
     logger.info(f"[HTTP] Cert directory (absolute): {cert_dir_abs}")
 
+    if rate_limit > 0:
+        logger.info(f"[HTTP] Rate limiting enabled: {rate_limit} req/sec, burst {rate_burst}")
+    else:
+        logger.info(f"[HTTP] Rate limiting disabled")
+
     # Check if database exists
     if not db_path_abs.exists():
         logger.error(f"[HTTP] Database not found: {db_path_abs}")
         raise FileNotFoundError(f"Database not found: {db_path_abs}")
 
-    # Initialize database
+    # Initialize database (db создается здесь)
     db = CertificateDatabase(db_path_abs)
 
-    # Create Flask app
-    app = create_repository_app(db, cert_dir_abs, logger)
+    # Create Flask app with rate limiting
+    app = create_repository_app(db, cert_dir_abs, logger, rate_limit, rate_burst)
 
     # Start server
     logger.info(f"[HTTP] Starting repository server on {host}:{port}")

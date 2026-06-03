@@ -372,3 +372,22 @@ class CertificateDatabase:
 
             conn.commit()
             return counter
+
+        def is_key_compromised(self, public_key_hash: str) -> bool:
+            """Check if a public key hash is in the compromised list"""
+            with self._get_connection() as conn:
+                cursor = conn.execute(
+                    "SELECT 1 FROM compromised_keys WHERE public_key_hash = ?",
+                    (public_key_hash,)
+                )
+                return cursor.fetchone() is not None
+
+        def get_compromised_keys(self) -> List[Dict[str, Any]]:
+            """Get all compromised keys"""
+            with self._get_connection() as conn:
+                cursor = conn.execute("""
+                    SELECT public_key_hash, certificate_serial, compromise_date, compromise_reason
+                    FROM compromised_keys
+                    ORDER BY compromise_date DESC
+                """)
+                return [dict(row) for row in cursor.fetchall()]
